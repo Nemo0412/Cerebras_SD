@@ -94,6 +94,7 @@ class EConfig(PretrainedConfig):
         tie_word_embeddings=False,
         rope_scaling=None,
         draft_vocab_size=32000,
+        head_dim=None,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -103,6 +104,8 @@ class EConfig(PretrainedConfig):
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
         self.num_attention_heads = num_attention_heads
+        # Optional explicit head dim (EAGLE3-gpt-oss: 64 with 64 heads → q=4096).
+        self.head_dim = head_dim
 
         # for backward compatibility
         if num_key_value_heads is None:
@@ -115,6 +118,11 @@ class EConfig(PretrainedConfig):
         self.pretraining_tp = pretraining_tp
         self.use_cache = use_cache
         self.rope_scaling = rope_scaling
+        # Prefer explicit rope_theta; yarn configs often stash it under rope_scaling.
+        self.rope_theta = kwargs.pop(
+            "rope_theta",
+            (rope_scaling or {}).get("rope_theta", 10000.0) if isinstance(rope_scaling, dict) else 10000.0,
+        )
         self._rope_scaling_validation()
 
         super().__init__(
@@ -128,20 +136,36 @@ class EConfig(PretrainedConfig):
     def _rope_scaling_validation(self):
         """
         Validate the `rope_scaling` configuration.
+
+        Accepts classic {type,factor} and modern HF dicts (rope_type=yarn/linear/...).
         """
         if self.rope_scaling is None:
             return
 
-        if not isinstance(self.rope_scaling, dict) or len(self.rope_scaling) != 2:
+        if not isinstance(self.rope_scaling, dict):
             raise ValueError(
-                "`rope_scaling` must be a dictionary with with two fields, `name` and `factor`, "
-                f"got {self.rope_scaling}"
+                f"`rope_scaling` must be a dictionary, got {type(self.rope_scaling)}"
             )
-        rope_scaling_type = self.rope_scaling.get("type", None)
+        rope_scaling_type = (
+            self.rope_scaling.get("type")
+            or self.rope_scaling.get("rope_type")
+            or self.rope_scaling.get("name")
+        )
         rope_scaling_factor = self.rope_scaling.get("factor", None)
-        if rope_scaling_type is None or rope_scaling_type not in ["linear", "dynamic"]:
+        allowed = {"linear", "dynamic", "yarn", "default", "su", "llama3"}
+        if rope_scaling_type is None or rope_scaling_type not in allowed:
             raise ValueError(
-                f"`rope_scaling`'s name field must be one of ['linear', 'dynamic'], got {rope_scaling_type}"
+                f"`rope_scaling` type/rope_type must be one of {sorted(allowed)}, "
+                f"got {rope_scaling_type}"
             )
-        if rope_scaling_factor is None or not isinstance(rope_scaling_factor, float) or rope_scaling_factor <= 1.0:
-            raise ValueError(f"`rope_scaling`'s factor field must be an float > 1, got {rope_scaling_factor}")
+        if rope_scaling_factor is not None:
+            try:
+                factor = float(rope_scaling_factor)
+            except (TypeError, ValueError) as e:
+                raise ValueError(
+                    f"`rope_scaling` factor must be float-compatible, got {rope_scaling_factor}"
+                ) from e
+            if factor <= 0:
+                raise ValueError(
+                    f"`rope_scaling` factor must be > 0, got {rope_scaling_factor}"
+                )

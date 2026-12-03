@@ -190,16 +190,22 @@ class LlamaAttention(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
-        self.head_dim = self.hidden_size // self.num_heads
+        # GPT-OSS EAGLE3 uses explicit head_dim (64) with q dim ≠ hidden_size.
+        explicit_hd = getattr(config, "head_dim", None)
+        if explicit_hd is not None:
+            self.head_dim = int(explicit_hd)
+        else:
+            self.head_dim = self.hidden_size // self.num_heads
+            if (self.head_dim * self.num_heads) != self.hidden_size:
+                raise ValueError(
+                    f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
+                    f" and `num_heads`: {self.num_heads})."
+                )
         self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.max_position_embeddings = config.max_position_embeddings
 
-        if (self.head_dim * self.num_heads) != self.hidden_size:
-            raise ValueError(
-                f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
-                f" and `num_heads`: {self.num_heads})."
-            )
+        # GPT-OSS EAGLE3: head_dim*num_heads may differ from hidden_size (64*64=4096 vs 2880).
         self.q_proj = nn.Linear(self.hidden_size * 2, self.num_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(self.hidden_size * 2, self.num_key_value_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(self.hidden_size * 2, self.num_key_value_heads * self.head_dim, bias=False)
@@ -220,8 +226,9 @@ class LlamaAttention(nn.Module):
                 base=float(rope_base))
         else:
             scaling_type = self.config.rope_scaling.get("type") or self.config.rope_scaling.get("rope_type")
-            scaling_factor = self.config.rope_scaling.get("factor", 1.0)
-            if scaling_type in (None, "default") or scaling_factor <= 1.0:
+            scaling_factor = float(self.config.rope_scaling.get("factor", 1.0))
+            # yarn / llama3 / default: use high-theta base RoPE (ok for demo max_len≪131k)
+            if scaling_type in (None, "default", "yarn", "su", "llama3") or scaling_factor <= 1.0:
                 self.rotary_emb = LlamaRotaryEmbedding(
                     self.head_dim,
                     max_position_embeddings=self.max_position_embeddings,

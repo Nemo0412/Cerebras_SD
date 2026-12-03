@@ -1350,6 +1350,9 @@ def verify_tree_step(
       'rsd'    — lossless residual sibling verify: test siblings in draft-sample
                  order; after rejecting x, p <- norm(max(p-q,0)) and q drops x.
                  Requires tree.dists/ranks (build with keep_dists=True).
+      'eagle'  — EAGLE-style lossless verify for TOP-K children (draft_mode
+                 'argmax'): siblings in draft-rank order, accept x w.p. p[x]
+                 (qx=1), on reject zero p[x] and renormalize.
 
     Input  = [pending, tree.tokens], length n+1.
     Output new_tokens = [accepted_path] ++ [correction], length n_acc+1.
@@ -1468,11 +1471,17 @@ def verify_tree_step(
     if eff_verify == 'auto':
         eff_verify = 'greedy' if temperature == 0.0 else 'simple'
 
-    if eff_verify == 'rsd':
-        # Lossless residual sibling verification matching Sampled-tree EAL.
-        # When path_topk>0, only residual-test nodes on the kept top-k paths
-        # (same pruned union as sample_rsd training). Off-union siblings are
-        # treated as never drafted — they do not consume residual mass.
+    if eff_verify in ('rsd', 'eagle'):
+        # rsd:   lossless residual sibling verification for children SAMPLED from
+        #        the draft (q kept, q[x]=0 after each reject).
+        # eagle: EAGLE-style lossless verification for children chosen as the
+        #        draft's TOP-K (deterministic proposal => point mass, qx=1).
+        #        Siblings are tried in draft-rank order; accept x w.p. p[x],
+        #        on reject p[x]=0 and renormalize (== EAGLE evaluate_posterior).
+        # When path_topk>0, only nodes on the kept top-k paths are tested
+        # (tree shape depends only on the draft, so this stays lossless).
+        # Off-union siblings are treated as never drafted.
+        is_eagle = (eff_verify == 'eagle')
         T_v = max(temperature, 1e-6)
         probs = torch.softmax(logits / T_v, dim=-1)
         children = [[] for _ in range(n)]
@@ -1494,7 +1503,7 @@ def verify_tree_step(
                     children[p] = [i for i in children[p] if i in keep]
         ranks = getattr(tree, 'ranks', None) or list(range(n))
         dists = getattr(tree, 'dists', None)
-        if dists is None:
+        if dists is None and not is_eagle:
             raise RuntimeError("verify_mode='rsd' requires keep_dists=True when building the tree")
         cur, best_path = -1, []
         while True:
@@ -1502,7 +1511,20 @@ def verify_tree_step(
             slot = 0 if cur < 0 else 1 + cur
             p = probs[slot].clone()
             acc = None
-            if kids:
+            if kids and is_eagle:
+                # Top-k children in draft-rank order; q is a point mass (qx=1).
+                for i in sorted(kids, key=lambda c: ranks[c]):
+                    x = tree_tokens_cpu[i]
+                    if random.random() <= p[x].item():
+                        acc = i
+                        break
+                    p[x] = 0.0
+                    s = p.sum()
+                    if s > 0:
+                        p = p / s
+                    else:
+                        p = probs[slot].clone()
+            elif kids:
                 dt, row = dists[cur]
                 q = dt[row].float().clone()
                 for i in sorted(kids, key=lambda c: ranks[c]):

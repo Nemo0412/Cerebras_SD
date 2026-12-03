@@ -461,7 +461,7 @@ def main():
                              'training); off-union siblings do not consume residual mass.')
     parser.add_argument('--verify-mode',
                         choices=['auto', 'greedy', 'simple', 'ratio', 'ratio_full',
-                                 'exclusive', 'rsd'],
+                                 'exclusive', 'rsd', 'eagle'],
                         default='auto',
                         help='Target verify rule: auto=greedy if T=0 else simple; '
                              'greedy=argmax match; simple=r ≤ p_t; ratio=r ≤ p_t/p_d; '
@@ -469,7 +469,10 @@ def main():
                              '(exact SpecDec correction); exclusive=one draw from p per '
                              'slot, siblings mutually exclusive; '
                              'rsd=residual sibling verify on the path-topk union '
-                             '(matches sample_rsd training; use --path-topk 4).')
+                             '(matches sample_rsd training; use --path-topk 4); '
+                             'eagle=EAGLE-style lossless verify for TOP-K children '
+                             '(use with --draft-mode argmax): rank order, accept w.p. '
+                             'p[x] (qx=1), zero+renormalize on reject.')
     args = parser.parse_args()
 
     # Parse top_k (int or comma-separated list)

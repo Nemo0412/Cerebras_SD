@@ -66,7 +66,8 @@ parser.add_argument('--temperature', type=float, default=1.0,
                          'probabilities. Draft tree stays greedy top-k.')
 parser.add_argument('--eal_mode', type=str, default='budget',
                     choices=['budget', 'path_topk', 'node_marginal', 'soft_topk',
-                             'sample_minpq', 'sample_rsd', 'sample_rsd_offline',
+                             'sample_minpq', 'sample_rsd', 'greedy_rsd',
+                             'sample_rsd_offline',
                              'sample_anyk',
                              'sample_cover', 'wsoft',
                              'greedy_topk', 'dense_tree', 'top4_kl_eal'],
@@ -89,6 +90,10 @@ parser.add_argument('--eal_mode', type=str, default='budget',
                          'RSD E[L]. loss = anchor_kl_coef*KL + '
                          'eal_aux_coef*(-dense_tv). '
                          'Eval with --draft-mode sample --verify-mode rsd. '
+                         'greedy_rsd: same dense residual TV loss as sample_rsd '
+                         'but the draft rolls out the greedy top-k tree '
+                         '(deterministic rank children). Eval with '
+                         '--draft-mode argmax --verify-mode eagle. '
                          'sample_rsd_offline: draft resamples a tree and keeps '
                          '--path_topk paths; a path is used only if its token '
                          'sequence matches a cached target-verified path from '
@@ -501,10 +506,12 @@ model.exact_starts_chunk = args.exact_starts_chunk
 model.exact_attn_backend = args.exact_attn_backend
 model.exact_batching = args.exact_batching
 model.exact_vocab_topk = args.exact_vocab_topk
-model.srsd_tgt_cache = bool(args.srsd_tgt_cache) and args.eal_mode == "sample_rsd"
+model.srsd_tgt_cache = bool(args.srsd_tgt_cache) and args.eal_mode in (
+    "sample_rsd", "greedy_rsd")
 model.anchor_chunk = int(args.anchor_chunk)
-if args.eal_mode == "sample_rsd":
-    print("[SmallLMTreeV2] sample_rsd loss = dense residual TV (Chain al_tv analogue)")
+if args.eal_mode in ("sample_rsd", "greedy_rsd"):
+    print(f"[SmallLMTreeV2] {args.eal_mode} loss = dense residual TV "
+          "(Chain al_tv analogue)")
     if model.anchor_chunk > 0:
         print(f"[SmallLMTreeV2] anchor_chunk={model.anchor_chunk} "
               f"(n_anchors={args.n_anchors})")

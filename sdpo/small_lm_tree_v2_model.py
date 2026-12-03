@@ -32,6 +32,10 @@ Per training step, per sample:
          E[min(1,p/q)]=Σmin(p,q); NO ratio-at-token / RL score term).
        Logged metric = analytic RSD E[L] with a=min(1,u/q).
        Eval: --draft-mode sample --verify-mode rsd --path-topk K.
+     greedy_rsd: same EAL loss as sample_rsd (dense residual TV, union KL,
+       anchor chunking) but the draft rolls out the GREEDY top-k tree
+       (deterministic children by draft rank) instead of sampling.
+       Eval: --draft-mode argmax --verify-mode eagle (qx=1) --path-topk K.
      sample_rsd_offline: draft still samples a fresh tree and keeps --path_topk
        paths; target logits come from --srsd_cache (a bank of target-verified
        paths). A draft path is kept only if its token sequence matches a
@@ -1565,14 +1569,14 @@ class SmallLMTreeV2Model(nn.Module):
             raise RuntimeError(
                 "sample_rsd_offline must be trained from --srsd_cache "
                 "(no online target verify)")
-        if eal_mode == "sample_rsd":
+        if eal_mode in ("sample_rsd", "greedy_rsd"):
             if last_sel is not None or full_leaf_sc is None:
                 raise RuntimeError(
-                    "sample_rsd needs every complete path scored before the "
+                    "sample_rsd/greedy_rsd need every complete path scored before the "
                     "node-budget prune; set tree_budget to cover the full tree")
             k_paths = min(int(path_topk), int(full_leaf_sc.size(1)))
             if k_paths <= 0:
-                raise RuntimeError("sample_rsd requires --path_topk > 0")
+                raise RuntimeError("sample_rsd/greedy_rsd require --path_topk > 0")
             union_parents, gather_index, path_sel = induce_path_topk_union(
                 self.tree_parents, self.paths, full_leaf_sc.detach(), k_paths)
             valid_u = gather_index >= 0
@@ -1724,7 +1728,7 @@ class SmallLMTreeV2Model(nn.Module):
                 "soft_topk", "sample_minpq", "sample_anyk", "sample_cover",
                 "wsoft", "greedy_topk", "dense_tree", "top4_kl_eal"):
             kl = drf_root.new_zeros(())
-        elif eal_mode == "sample_rsd":
+        elif eal_mode in ("sample_rsd", "greedy_rsd"):
             slot = parents + 1
             n_sib = torch.zeros(B, N + 1, device=device).scatter_add_(
                 1, slot, node_mask.float())
@@ -1861,8 +1865,9 @@ class SmallLMTreeV2Model(nn.Module):
                 accept = torch.rand_like(ratio) <= ratio
                 eal = longest_path_from_accept(accept, parents)
             n_report = int(N)
-        elif eal_mode == "sample_rsd":
-            # Train: dense residual TV (Chain al_tv analogue under RSD).
+        elif eal_mode in ("sample_rsd", "greedy_rsd"):
+            # Train: dense residual TV (Chain al_tv analogue under RSD;
+            # greedy_rsd: same loss, greedy top-k rollout).
             # Log: analytic RSD E[L|tree] on the path-topk union (eval metric).
             eal_loss = -sampled_tree_dense_tv_eal(
                 tokens, tgt_node, drf_node, parents, temperature=T,
@@ -2118,7 +2123,7 @@ class SmallLMTreeV2Model(nn.Module):
         else:
             raise ValueError(
                 "eal_mode must be 'budget', 'path_topk', 'node_marginal', "
-                f"'soft_topk', 'sample_minpq', 'sample_rsd', "
+                f"'soft_topk', 'sample_minpq', 'sample_rsd', 'greedy_rsd', "
                 f"'sample_rsd_offline', 'sample_anyk', "
                 f"'sample_cover', or 'wsoft', got {eal_mode}")
         out = {
@@ -2130,7 +2135,7 @@ class SmallLMTreeV2Model(nn.Module):
                          else None),
             "path_stats": path_stats if eal_mode == "top4_kl_eal" else None,
         }
-        if eal_mode == "sample_rsd":
+        if eal_mode in ("sample_rsd", "greedy_rsd"):
             bank = getattr(self, "_srsd_tgt_bank", None)
             out["tgt_cache_hit_rate"] = (
                 float(bank.hit_rate) if bank is not None else 0.0)
@@ -2968,8 +2973,8 @@ class SmallLMTreeV2Model(nn.Module):
             del tgt_hidden
         del drf_hidden
 
-        # Context keys for the online target path bank (sample_rsd).
-        if eal_mode == "sample_rsd" and bool(getattr(self, "srsd_tgt_cache", False)):
+        # Context keys for the online target path bank (sample_rsd/greedy_rsd).
+        if eal_mode in ("sample_rsd", "greedy_rsd") and bool(getattr(self, "srsd_tgt_cache", False)):
             try:
                 from sdpo.srsd_tgt_cache import ctx_key_from_prefix
             except ImportError:
@@ -2980,12 +2985,12 @@ class SmallLMTreeV2Model(nn.Module):
         else:
             self._srsd_ctx_keys = None
 
-        # sample_rsd: optional anchor micro-batching. Roll out at most
-        # --anchor_chunk trees at once; activation checkpointing keeps peak
-        # memory near one chunk while n_anchors can be larger (e.g. 16/32).
+        # sample_rsd/greedy_rsd: optional anchor micro-batching. Roll out at
+        # most --anchor_chunk trees at once; activation checkpointing keeps
+        # peak memory near one chunk while n_anchors can be larger (e.g. 16/32).
         anchor_chunk = int(getattr(self, "anchor_chunk", 0) or 0)
         use_anchor_chunks = (
-            eal_mode == "sample_rsd"
+            eal_mode in ("sample_rsd", "greedy_rsd")
             and anchor_chunk > 0
             and len(batch_idx) > anchor_chunk
         )
@@ -3081,7 +3086,7 @@ class SmallLMTreeV2Model(nn.Module):
                           + float(anchor_kl_coef) * out["kl"])
             if dense_loss is not None:
                 total_loss = total_loss + dense_loss
-        elif eal_mode == "sample_rsd":
+        elif eal_mode in ("sample_rsd", "greedy_rsd"):
             # Match sample_anyk: EAL (+ score) is primary; KL optional via coef.
             total_loss = (float(eal_aux_coef) * out["eal_loss"]
                           + float(anchor_kl_coef) * out["kl"])

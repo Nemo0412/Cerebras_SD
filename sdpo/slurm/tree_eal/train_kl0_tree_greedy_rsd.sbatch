@@ -53,6 +53,21 @@ export TRITON_CACHE_DIR=/scratch/ll5914/logs/tree_eal/triton
 export SDPO_DATALOADER_WORKERS=${SDPO_DATALOADER_WORKERS:-4}
 mkdir -p "$TRITON_CACHE_DIR" "$WANDB_DIR" "$ROOT" /scratch/ll5914/logs/tree_eal
 
+# Sibling lock (same pattern as evals): only the first copy to allocate runs;
+# the others exit 0 and are cancelled by the winner if still pending.
+LOCK=/scratch/ll5914/loss_train_q8_q06/.train_lock_${TAG}
+if mkdir "$LOCK" 2>/dev/null; then
+  echo "winner job=${SLURM_JOB_ID} part=${SLURM_JOB_PARTITION:-?} $(date -Is)" | tee "$LOCK/winner.txt"
+  for jid in $(squeue -u "$USER" -h -n "${SLURM_JOB_NAME}" -o '%i' 2>/dev/null || true); do
+    [ "$jid" = "${SLURM_JOB_ID}" ] && continue
+    echo "cancelling sibling $jid"
+    scancel "$jid" 2>/dev/null || true
+  done
+else
+  echo "sibling already claimed ($(cat "$LOCK/winner.txt" 2>/dev/null || echo ?)); exiting"
+  exit 0
+fi
+
 # Fresh run
 rm -rf "${ROOT}/state_"* "${ROOT}/hf_epoch_"* "${ROOT}/hf_best_al" "${ROOT}/hf_mid" \
        "${ROOT}/train_steps.jsonl" "${ROOT}/epoch_metrics.jsonl" "${ROOT}/mid" 2>/dev/null || true

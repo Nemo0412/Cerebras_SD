@@ -67,6 +67,7 @@ parser.add_argument('--temperature', type=float, default=1.0,
 parser.add_argument('--eal_mode', type=str, default='budget',
                     choices=['budget', 'path_topk', 'node_marginal', 'soft_topk',
                              'sample_minpq', 'sample_rsd', 'greedy_rsd',
+                             'greedy_eagle',
                              'sample_rsd_offline',
                              'sample_anyk',
                              'sample_cover', 'wsoft',
@@ -93,6 +94,10 @@ parser.add_argument('--eal_mode', type=str, default='budget',
                          'greedy_rsd: same dense residual TV loss as sample_rsd '
                          'but the draft rolls out the greedy top-k tree '
                          '(deterministic rank children). Eval with '
+                         '--draft-mode argmax --verify-mode eagle. '
+                         'greedy_eagle: greedy top-k rollout + dense TV under '
+                         'eagle residual (reject zeros u[x] and renorm; matches '
+                         'eval --verify-mode eagle). Eval with '
                          '--draft-mode argmax --verify-mode eagle. '
                          'sample_rsd_offline: draft resamples a tree and keeps '
                          '--path_topk paths; a path is used only if its token '
@@ -507,11 +512,12 @@ model.exact_attn_backend = args.exact_attn_backend
 model.exact_batching = args.exact_batching
 model.exact_vocab_topk = args.exact_vocab_topk
 model.srsd_tgt_cache = bool(args.srsd_tgt_cache) and args.eal_mode in (
-    "sample_rsd", "greedy_rsd")
+    "sample_rsd", "greedy_rsd", "greedy_eagle")
 model.anchor_chunk = int(args.anchor_chunk)
-if args.eal_mode in ("sample_rsd", "greedy_rsd"):
+if args.eal_mode in ("sample_rsd", "greedy_rsd", "greedy_eagle"):
+    rmode = "eagle" if args.eal_mode == "greedy_eagle" else "rsd"
     print(f"[SmallLMTreeV2] {args.eal_mode} loss = dense residual TV "
-          "(Chain al_tv analogue)")
+          f"(residual_mode={rmode})")
     if model.anchor_chunk > 0:
         print(f"[SmallLMTreeV2] anchor_chunk={model.anchor_chunk} "
               f"(n_anchors={args.n_anchors})")

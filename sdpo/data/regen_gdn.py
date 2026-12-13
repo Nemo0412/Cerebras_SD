@@ -39,16 +39,27 @@ def first_stop(text):
     return min(cuts) if cuts else -1
 
 
-def load_prompts(path):
+# First turns that only make sense mid-conversation (ShareGPT splits long chats).
+FILLER = {"continue", "please continue", "continue please", "go on", "keep going", "more", "next",
+          "elaborate", "thank you", "thanks", "finish your answer", "expand code further",
+          "add more points", "test"}
+
+
+def load_prompts(path, min_chars=10):
+    """(id, first human turn) pairs, deduplicated by text (first id kept); drops
+    turns shorter than min_chars and continuation filler such as "continue"."""
     with open(path) as f:
         text = f.read().strip()
     data = json.loads(text) if text.startswith("[") else [json.loads(l) for l in text.splitlines() if l.strip()]
-    out = []
+    out, seen = [], set()
     for i, conv in enumerate(data):
         turns = conv.get("conversations") or []
-        q = next((t.get("value", "") for t in turns if t.get("from") in ("human", "user")), "")
-        if q.strip():
-            out.append((str(conv.get("id", i)), q))
+        q = next((t.get("value", "") for t in turns if t.get("from") in ("human", "user")), "").strip()
+        key = q.lower().rstrip(".!? ")
+        if len(q) < min_chars or key in FILLER or q in seen:
+            continue
+        seen.add(q)
+        out.append((str(conv.get("id", i)), q))
     return out
 
 
@@ -122,6 +133,7 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--max-samples", type=int, default=0)
+    ap.add_argument("--min-prompt-chars", type=int, default=10)
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
@@ -133,7 +145,7 @@ def main():
     model = GdnLM.from_pretrained(path, torch.bfloat16).cuda().eval()
     model.restore_fp32_gates()
 
-    prompts = load_prompts(args.data)
+    prompts = load_prompts(args.data, args.min_prompt_chars)
     if args.max_samples:
         prompts = prompts[:args.max_samples]
     prompts = prompts[args.shard::args.num_shards]

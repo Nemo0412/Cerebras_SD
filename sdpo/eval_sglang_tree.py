@@ -138,12 +138,21 @@ class Server:
                 raise RuntimeError(
                     f"SGLang server exited with code {self.proc.returncode} "
                     f"during startup; see {self.log_path}")
+            # Prefer /model_info: /health_generate can hang forever on some
+            # vanilla (non-spec) A6000 setups while the HTTP server is up.
             try:
-                http_json(self.base + "/health_generate", timeout=30)
+                http_json(self.base + "/model_info", timeout=5)
                 print(f"[SGL-EVAL] server ready after {time.time() - t0:.0f}s")
                 return
-            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
-                time.sleep(3)
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError,
+                    urllib.error.HTTPError):
+                try:
+                    http_json(self.base + "/get_model_info", timeout=5)
+                    print(f"[SGL-EVAL] server ready after {time.time() - t0:.0f}s")
+                    return
+                except (urllib.error.URLError, ConnectionError, TimeoutError, OSError,
+                        urllib.error.HTTPError):
+                    time.sleep(3)
         self.close()
         raise RuntimeError(
             f"SGLang server not ready after {timeout}s; see {self.log_path}")

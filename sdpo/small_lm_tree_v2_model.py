@@ -12,7 +12,9 @@ Example (production eval config):
 Per training step, per sample:
   1. Target prefix forward (frozen, KV cache, no grad).
   2. Draft prefix forward (KV cache).
-  3. Pick anchor position (random valid in loss_mask).
+  3. Pick anchor position: predictor index t where loss_mask[t+1]==1.
+     Logits at t predict the first drafted token, same shift as Chain
+     (mask = loss_mask[:, 1:]) and as decode, whose pending token is t.
   4. Draft tree rollout, gamma sequential forwards:
      Step 0: read prefix logits → top-K[0] roots
      Step d ≥ 1: forward depth-(d-1) tokens (with tree-attn mask) → top-K[d]
@@ -25,9 +27,10 @@ Per training step, per sample:
        E[L] = sum over nodes of prod_{v on path} alpha_v (siblings are mutually
        exclusive under one target draw per slot). loss = -E[L].
        Eval must use --draft-mode sample --verify-mode ratio.
-     sample_rsd (online Sampled tree EAL): draft samples the full tree, keeps
-       the --path_topk draft-score paths, and target verifies ONLY that
-       pruned union. Train loss = Chain-style dense residual TV EAL:
+     sample_rsd (online Sampled tree EAL): draft expands the full tree and
+       target verifies every node. Train EAL is the full-tree residual
+       accept length. --path_topk is an eval prune only; it does not drop
+       paths from the train loss. Train loss = Chain-style dense residual TV EAL:
          β = Σ_v min(u_v, q_v) under the RSD residual (identity
          E[min(1,p/q)]=Σmin(p,q); NO ratio-at-token / RL score term).
        Logged metric = analytic RSD E[L] with a=min(1,u/q).
@@ -59,6 +62,18 @@ try:
     from transformers.cache_utils import DynamicLayer
 except ImportError:
     DynamicLayer = object
+
+
+def predictor_anchor_positions(loss_mask_row):
+    """Predictor indices whose next token is supervised.
+
+    loss_mask[i] == 1 marks token i. Causal logits at index t predict token
+    t+1, so a decode window that drafts the supervised token i starts at
+    pending index t = i-1. Chain uses the same shift: mask = loss_mask[:, 1:].
+    Indexing anchors by loss_mask == 1 puts the tree one token late: the
+    first drafted token is the token AFTER the supervised one.
+    """
+    return (loss_mask_row[1:] == 1).nonzero(as_tuple=True)[0]
 
 
 def _build_tree_topology(top_k_per_depth):
@@ -312,10 +327,10 @@ def sampled_tree_rsd_eal(tokens, tgt_node, drf_node, parents, temperature=1.0,
     after rejecting v: u <- norm(max(u - q, 0)), q[v] <- 0 and renorm q.
     E[L] = sum_v P(A(v)). Target u is detached.
 
-    Used as a stopgrad / logged metric for sample_rsd (train loss is
-    sampled_tree_dense_tv_eal). Residual (u, q) trajectories are stopgrad;
-    live draft grad through q_live[x] is unused when this is only logged.
-    parents may be [N] or [B, N]. node_mask [B, N] optional path-limited verify.
+    Default train loss for sample_rsd (see --sample_rsd_objective). Residual
+    (u, q) trajectories are stopgrad; live draft grad flows through q_live[x]
+    via a=min(1,u[x]/q[x]). parents may be [N] or [B, N]. node_mask [B, N]
+    optional path-limited verify.
     """
     B, N = tokens.shape
     T = max(float(temperature), 1e-6)
@@ -486,6 +501,335 @@ def sampled_tree_dense_tv_eal(tokens, tgt_node, drf_node, parents, temperature=1
         accumulate=False,
     ).view(B, N)
     return P_accept.sum(dim=-1)
+
+
+def sampled_tree_dense_branch_eal(tokens, tgt_node, drf_node, parents,
+                                  temperature=1.0, node_mask=None):
+    """Legacy alias of hybrid dense_tree (β-reach). Prefer slide_dense."""
+    return sampled_tree_dense_tree_eal(
+        tokens, tgt_node, drf_node, parents, temperature=temperature,
+        node_mask=node_mask)
+
+
+def _tree_residual_groups(tokens, tgt_node, drf_node, parents, temperature,
+                          node_mask, mode, dense_coef=1.0, mix_coef=1.0):
+    """Shared Sibling-Aware tree EAL over residual sibling groups.
+
+    mode:
+      "slide_dense": reach*(a·(1+EAL_child)+λ·(β-α)+), reach*=(1-a)
+          only overfit PASS so far (+0.073); live ratio (40k anti-sample risk).
+      "slide_reach_sg": same value as slide_dense but reach*=(1-a.detach())
+          live a on accept credit; stopgrad reject. 40k still FAIL (−0.118).
+      "slide_frac": accept uses a_μ=μ·a+(1-μ)·a.detach(), reach*=(1-a.detach())
+          dial live-ratio anti-sample vs overfit signal via mix_coef=μ.
+      "path_tv_sib": sibling-aware residual (u, alive, slide order) kept.
+          Main sibling t=0: value a, grad via â=α/q.detach() (Chain-TV);
+          child/reach stopgrad. Later siblings: live a + a.detach() reject.
+          Depth-0 length credit scaled by mix_coef (= first-layer weight).
+          Same residual E[L] value as slide; log metric = analytic RSD E[L].
+      "path_frac_sib": same residual sibling EAL value a=min(1,u/q).
+          Main sibling t=0 accept uses a_μ=μ·a+(1-μ)·â, â=α/q.detach();
+          later siblings keep live a. Reject reach uses a.detach().
+          mix_coef=μ_main dials main-path live-a. λ·(β-α) on every sibling.
+      "safe_slide": â=α/q.detach() slide + λ·(β-α)  [failed gate]
+      "struct_beta_ad": β + a.detach()·EAL, reach*=(1-a.detach())
+      "struct_dense": β + α·EAL, reach*=(1-a.detach())
+      "hybrid_beta": β-reach; "dense_on_a": β + live a
+    """
+    B, N = tokens.shape
+    T = max(float(temperature), 1e-6)
+    V = drf_node.size(-1)
+    q_floor = 1e-9
+    lam = float(dense_coef)
+    mu = float(mix_coef)
+    p_full = torch.softmax(tgt_node / T, dim=-1).detach()
+    q_full = torch.softmax(drf_node / T, dim=-1)
+    out = q_full.new_zeros(B)
+    for b in range(B):
+        parents_b = parents[b] if parents.dim() == 2 else parents
+        children = [[] for _ in range(N)]
+        roots = []
+        for i in range(N):
+            if node_mask is not None and not bool(node_mask[b, i]):
+                continue
+            p = int(parents_b[i].item())
+            if p < 0:
+                roots.append(i)
+            else:
+                children[p].append(i)
+        eal_below = [None] * N
+
+        def node_depth(i):
+            d, cur = 0, i
+            while True:
+                p = int(parents_b[cur].item())
+                if p < 0:
+                    return d
+                cur = p
+                d += 1
+                if d > N:
+                    return d
+
+        def group_eal(sibs):
+            if not sibs:
+                return q_full.new_zeros(())
+            sibs = sorted(sibs)
+            head = sibs[0]
+            # Greedy expand stores top-k children in index order, so the first
+            # sibling is the main / greedy token of this residual slot.
+            group_depth = node_depth(head)
+            len_w = mu if (mode == "path_tv_sib" and group_depth == 0) else 1.0
+            q_live = q_full[b, head, :]
+            p_live = p_full[b, head, :]
+            q_det = q_live.detach()
+            with torch.no_grad():
+                u = p_live.clone()
+                alive = torch.ones(V, device=q_det.device, dtype=q_det.dtype)
+                u_list, alive_list = [], []
+                for t, node in enumerate(sibs):
+                    u_list.append(u.clone())
+                    alive_list.append(alive.clone())
+                    if t + 1 == len(sibs):
+                        break
+                    x = int(tokens[b, node].item())
+                    q_res = (q_det * alive)
+                    q_res = q_res / q_res.sum().clamp(min=q_floor)
+                    u = torch.clamp(u - q_res, min=0.0)
+                    u = u / u.sum().clamp(min=q_floor)
+                    alive = alive.scatter(
+                        0, torch.tensor([x], device=alive.device),
+                        torch.zeros(1, device=alive.device, dtype=alive.dtype))
+            reach = q_live.new_ones(())
+            total = q_live.new_zeros(())
+            for t, node in enumerate(sibs):
+                x = int(tokens[b, node].item())
+                q_slot = q_live * alive_list[t]
+                q_slot = q_slot / q_slot.sum().clamp(min=q_floor)
+                beta = torch.minimum(u_list[t], q_slot).sum().clamp(0.0, 1.0)
+                alpha = torch.minimum(u_list[t][x], q_slot[x]).clamp(0.0, 1.0)
+                # Slide a = min(1, u[x]/q[x]).
+                q_x = q_slot[x].clamp(min=q_floor)
+                a = (u_list[t][x] / q_x).clamp(max=1.0)
+                # TV-safe â: same value as a, grad only through α=min(u,q).
+                a_hat = (alpha / q_x.detach()).clamp(max=1.0)
+                child_extra = eal_below[node]
+                if child_extra is None:
+                    child_extra = q_live.new_zeros(())
+                undrafted = (beta - alpha).clamp(min=0.0)
+                if mode == "safe_slide":
+                    total = total + reach * (
+                        a_hat * (1.0 + child_extra) + lam * undrafted)
+                    reach = reach * (1.0 - a_hat)
+                elif mode == "slide_reach_sg":
+                    total = total + reach * (
+                        a * (1.0 + child_extra) + lam * undrafted)
+                    reach = reach * (1.0 - a.detach())
+                elif mode == "slide_frac":
+                    # μ=1 → slide_reach_sg; μ=0 → fully stopgrad accept weight.
+                    a_mu = mu * a + (1.0 - mu) * a.detach()
+                    total = total + reach * (
+                        a_mu * (1.0 + child_extra) + lam * undrafted)
+                    reach = reach * (1.0 - a.detach())
+                elif mode == "path_tv_sib":
+                    if t == 0:
+                        # Main sibling: value stays a=min(1,u/q) (derived E[L]).
+                        # â=α/q.detach() equals a; grad flows only through
+                        # α=min(u,q), i.e. Chain-TV on the drafted token.
+                        total = total + reach * (
+                            a_hat * (len_w + a.detach() * child_extra))
+                    else:
+                        # Later siblings: live a (overfit signal) + stopgrad reach.
+                        total = total + reach * (
+                            a * (len_w + child_extra) + lam * undrafted)
+                    reach = reach * (1.0 - a.detach())
+                elif mode == "path_frac_sib":
+                    if t == 0:
+                        # Value stays a. μ_main dials how much live-a remains.
+                        a_main = mu * a + (1.0 - mu) * a_hat
+                        total = total + reach * (
+                            a_main * (1.0 + a.detach() * child_extra)
+                            + lam * undrafted)
+                    else:
+                        total = total + reach * (
+                            a * (1.0 + child_extra) + lam * undrafted)
+                    reach = reach * (1.0 - a.detach())
+                elif mode == "struct_beta_ad":
+                    total = total + reach * (beta + a.detach() * child_extra)
+                    reach = reach * (1.0 - a.detach())
+                elif mode == "struct_dense":
+                    total = total + reach * (beta + alpha * child_extra)
+                    reach = reach * (1.0 - a.detach())
+                elif mode == "hybrid_beta":
+                    total = total + reach * (beta + alpha * child_extra)
+                    reach = reach * (1.0 - beta)
+                elif mode == "dense_on_a":
+                    total = total + reach * (beta + a * child_extra)
+                    reach = reach * (1.0 - a)
+                else:  # slide_dense
+                    total = total + reach * (
+                        a * (1.0 + child_extra) + lam * undrafted)
+                    reach = reach * (1.0 - a)
+            return total
+
+        def depth_of(i):
+            d, cur = 0, i
+            while True:
+                p = int(parents_b[cur].item())
+                if p < 0:
+                    return d
+                cur = p
+                d += 1
+                if d > N:
+                    return d
+
+        nodes_with_kids = [i for i in range(N) if children[i]]
+        nodes_with_kids.sort(key=depth_of, reverse=True)
+        for i in nodes_with_kids:
+            eal_below[i] = group_eal(children[i])
+        out[b] = group_eal(roots)
+    return out
+
+
+def sampled_tree_dense_tree_eal(tokens, tgt_node, drf_node, parents,
+                                temperature=1.0, node_mask=None):
+    """Legacy hybrid: β-reach dense Tree EAL (failed overfit gate)."""
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="hybrid_beta")
+
+
+def sampled_tree_slide_dense_eal(tokens, tgt_node, drf_node, parents,
+                                 temperature=1.0, node_mask=None,
+                                 dense_coef=1.0):
+    """Slide-isomorphic Tree EAL + dense undrafted bonus.
+
+    Backbone identical to slide / RSD:
+      EAL = a(1+EAL_child) + (1-a)·(next sibling…), a=min(1,u[x]/q[x]).
+    At each residual step also add λ·(β-α)_+ where β=Σmin(u,q) and
+    α=min(u[x],q[x]) — Chain dense credit on undrafted mass only, without
+    replacing (1-a) by (1-β). λ=0 → exact slide recursive EAL.
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="slide_dense", dense_coef=dense_coef)
+
+
+def sampled_tree_dense_on_a_eal(tokens, tgt_node, drf_node, parents,
+                                temperature=1.0, node_mask=None):
+    """Dense length β + slide reject/subtree gate a.
+
+    contrib = reach·(β + a·EAL_child), reach ← reach·(1-a).
+    Aligns full vocab (β) while sibling survival stays eval-isomorphic.
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="dense_on_a")
+
+
+def sampled_tree_struct_dense_eal(tokens, tgt_node, drf_node, parents,
+                                  temperature=1.0, node_mask=None):
+    """Sibling-Aware structure (stopgrad a) + dense β/α value (no anti-sample).
+
+    contrib = reach · (β + α · EAL_child), reach ← reach·(1-a.detach()).
+    Failed 64-overfit gate (−0.025): α child gate under-weights vs eval a.
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="struct_dense")
+
+
+def sampled_tree_safe_slide_eal(tokens, tgt_node, drf_node, parents,
+                                temperature=1.0, node_mask=None,
+                                dense_coef=1.0):
+    """Slide-isomorphic Tree EAL with TV-safe accept â=α/q.detach().
+
+    Same recursion as slide_dense / RSD:
+      EAL = â(1+EAL_child) + (1-â)·(next…) + λ·(β-α)_+
+    but â = min(u[x],q[x]) / q[x].detach() equals a=min(1,u/q) in value while
+    ∂/∂q flows only through α=min(u,q) — Chain-style, no ratio anti-sample.
+    λ=0 → pure TV-safe slide; λ=1 → + undrafted dense (gate-passing shape).
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="safe_slide", dense_coef=dense_coef)
+
+
+def sampled_tree_struct_beta_ad_eal(tokens, tgt_node, drf_node, parents,
+                                    temperature=1.0, node_mask=None):
+    """Dense β length + stopgrad(a) child/reject (eval-matched routing)."""
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="struct_beta_ad")
+
+
+def sampled_tree_slide_reach_sg_eal(tokens, tgt_node, drf_node, parents,
+                                    temperature=1.0, node_mask=None,
+                                    dense_coef=1.0):
+    """slide_dense value with stopgrad reject: live a on accept, a.detach() on reach."""
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="slide_reach_sg", dense_coef=dense_coef)
+
+
+def sampled_tree_slide_frac_eal(tokens, tgt_node, drf_node, parents,
+                                temperature=1.0, node_mask=None,
+                                dense_coef=1.0, mix_coef=0.5):
+    """Fractional live-a accept + stopgrad reject.
+
+    a_μ = μ·a + (1-μ)·a.detach(); value equals slide_*; μ dials anti-sample.
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="slide_frac", dense_coef=dense_coef, mix_coef=mix_coef)
+
+
+def sampled_tree_path_tv_sib_eal(tokens, tgt_node, drf_node, parents,
+                                 temperature=1.0, node_mask=None,
+                                 dense_coef=1.0, first_w=2.0):
+    """Sibling-aware residual EAL with Chain-TV grad on the main sibling.
+
+    Residual (u, alive) and sibling order stay as derived. Main sibling keeps
+    value a=min(1,u/q) but backprops â=α/q.detach() (Chain-TV). Later siblings
+    keep live a. first_w scales depth-0 length credit.
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="path_tv_sib", dense_coef=dense_coef, mix_coef=first_w)
+
+
+def sampled_tree_path_frac_sib_eal(tokens, tgt_node, drf_node, parents,
+                                   temperature=1.0, node_mask=None,
+                                   dense_coef=1.0, mix_coef=0.5):
+    """Sibling-aware residual EAL; main sibling keeps a fraction of live a.
+
+    Residual (u, alive) and sibling order stay as derived. Value of every
+    sibling remains a=min(1,u/q). Main sibling accept is
+    a_μ=μ·a+(1-μ)·â with â=α/q.detach(). Later siblings keep live a.
+    Reject reach uses a.detach(). mix_coef is μ_main.
+    """
+    return _tree_residual_groups(
+        tokens, tgt_node, drf_node, parents, temperature, node_mask,
+        mode="path_frac_sib", dense_coef=dense_coef, mix_coef=mix_coef)
+
+
+def sampled_tree_width_eal(tokens, tgt_node, drf_node, parents, temperature=1.0,
+                           node_mask=None):
+    """Finite drafted-width Tree EAL (no full-vocab β).
+
+    On each drafted node v: α_v = min(p_v, q_v). Slot advances if ANY drafted
+    sibling would be accepted (independent tests), so E[L] uses the any-accept
+    survival recursion — the finite-k analogue of al_tree's 1-(1-β)^k, but β
+    is only the drafted support, not Σ_v min(p,q) over the whole vocab.
+    """
+    T = max(float(temperature), 1e-6)
+    tok_idx = tokens.long().unsqueeze(-1)
+    p_node = torch.softmax(tgt_node / T, dim=-1).gather(-1, tok_idx).squeeze(-1)
+    q_node = torch.softmax(drf_node / T, dim=-1).gather(-1, tok_idx).squeeze(-1)
+    if node_mask is not None:
+        p_node = p_node * node_mask.float()
+        q_node = q_node * node_mask.float()
+    alpha = torch.minimum(p_node.detach(), q_node)
+    return tree_expected_accepted_length(alpha, parents)
 
 
 def tree_path_sum_eal(alpha, parents):
@@ -1439,11 +1783,14 @@ class SmallLMTreeV2Model(nn.Module):
         drf_root = drf_anchor_logits.float()
         tgt_root = tgt_anchor_logits.float()
         root_lp = F.log_softmax(drf_root, dim=-1)
-        # sample_minpq: the draft SAMPLES k distinct children per node at T,
-        # matching eval --draft-mode sample. Otherwise greedy top-k.
-        sample_tree = eal_mode in (
+        # sample_*: default multinomial expand (matches eval --draft-mode sample).
+        # Set model.tree_draft_mode='greedy' to expand top-k instead (matches
+        # eval --draft-mode argmax; avoids anti-sampling when loss uses ratio/RSD).
+        sample_modes = (
             "sample_minpq", "sample_anyk", "sample_cover",
             "sample_rsd", "sample_rsd_offline")
+        draft_mode = str(getattr(self, "tree_draft_mode", "sample")).lower()
+        sample_tree = (eal_mode in sample_modes) and (draft_mode != "greedy")
         if sample_tree:
             with torch.no_grad():
                 root_tok = torch.multinomial(
@@ -1566,131 +1913,43 @@ class SmallLMTreeV2Model(nn.Module):
                 "sample_rsd_offline must be trained from --srsd_cache "
                 "(no online target verify)")
         if eal_mode == "sample_rsd":
+            # Full drafted tree. Eval may later keep only --path_topk paths,
+            # but the train EAL is the residual accept length of every node.
+            # Pruning to the top-k union before the loss changes which siblings
+            # consume residual mass, so that objective is not the full-tree EAL.
             if last_sel is not None or full_leaf_sc is None:
                 raise RuntimeError(
-                    "sample_rsd needs every complete path scored before the "
-                    "node-budget prune; set tree_budget to cover the full tree")
-            k_paths = min(int(path_topk), int(full_leaf_sc.size(1)))
-            if k_paths <= 0:
-                raise RuntimeError("sample_rsd requires --path_topk > 0")
-            union_parents, gather_index, path_sel = induce_path_topk_union(
-                self.tree_parents, self.paths, full_leaf_sc.detach(), k_paths)
-            valid_u = gather_index >= 0
-            M = gather_index.size(1)
-            gi = gather_index.clamp(min=0)
-            tok_u = torch.where(valid_u, tokens.gather(1, gi), torch.zeros_like(gi))
-            dep_full = depths.to(device=device, dtype=torch.long).view(1, -1).expand(B, -1)
-            depths_u = torch.where(valid_u, dep_full.gather(1, gi), torch.zeros_like(gi))
-            drf_u = drf_node.gather(
-                1, gi.unsqueeze(-1).expand(B, M, drf_node.size(-1)))
-            path_tpl = self.paths.to(device)
-            path_nodes = path_tpl[path_sel]  # [B, K, gamma]
-            path_toks = tokens.gather(
-                1, path_nodes.reshape(B, -1)).view(B, k_paths, gamma)
-
-            # Online target path cache: skip target forward when every kept
-            # path's token sequence is already in the LRU bank.
-            try:
-                from sdpo.srsd_tgt_cache import path_key
-            except ImportError:
-                from srsd_tgt_cache import path_key
-            bank = getattr(self, "_srsd_tgt_bank", None)
-            ctx_keys = getattr(self, "_srsd_ctx_keys", None)
-            use_bank = bank is not None and bool(getattr(self, "srsd_tgt_cache", False))
-            row_hit = torch.zeros(B, dtype=torch.bool, device=device)
-            path_entries = [[None] * k_paths for _ in range(B)]
-            if use_bank and ctx_keys is not None:
-                for b in range(B):
-                    ctx = ctx_keys[b]
-                    all_h = True
-                    for ki in range(k_paths):
-                        key = path_key(ctx, path_toks[b, ki])
-                        ent = bank.get(key)
-                        path_entries[b][ki] = (key, ent)
-                        if ent is None:
-                            all_h = False
-                    row_hit[b] = all_h
-
-            V = int(drf_u.size(-1))
-            if use_bank and bool(row_hit.all().item()):
-                # Reconstruct dense parent-slot logits from cached top-m.
-                tgt_node = drf_u.new_empty(B, M, V)
-                for b in range(B):
-                    live_to_dense = {}
-                    for ki in range(k_paths):
-                        _key, ent = path_entries[b][ki]
-                        ids_c, logits_c = ent
-                        dense = bank.reconstruct(ids_c, logits_c, V, device)
-                        for d in range(gamma):
-                            live_n = int(path_nodes[b, ki, d].item())
-                            live_to_dense[live_n] = dense[d]
-                    for j in range(M):
-                        if not bool(valid_u[b, j]):
-                            tgt_node[b, j] = 0
-                            continue
-                        live_n = int(gather_index[b, j].item())
-                        tgt_node[b, j] = live_to_dense[live_n]
-                self._srsd_cache_skipped = float(B)
-            else:
-                tgt_cache, max_kv_t = _pad_cache_batch(
-                    tgt_keys, tgt_values, batch_idx, kv_lens)
-                assert max_kv_t == max_kv
-                pos_u = a_t.view(B, 1) + 1 + depths_u
-                tree_mask_u = self._target_mask_batch(
-                    kv_lens, max_kv, union_parents, device, self.target_model.dtype)
-                with torch.no_grad():
-                    tgt_out = self.target_model(
-                        input_ids=tok_u,
-                        attention_mask=tree_mask_u,
-                        position_ids=pos_u,
-                        past_key_values=tgt_cache,
-                        use_cache=False,
-                        return_dict=True,
-                    )
-                tgt_tree_u = tgt_out.logits.float()
-                del tgt_out
-                has_par_u = union_parents >= 0
-                gathered_u = tgt_tree_u.gather(
-                    1, union_parents.clamp(min=0).unsqueeze(-1).expand(
-                        B, M, tgt_tree_u.size(-1)))
-                tgt_node = torch.where(
-                    has_par_u.unsqueeze(-1),
-                    gathered_u,
-                    tgt_root.unsqueeze(1).expand(B, M, -1),
+                    "sample_rsd needs the full tree; set tree_budget to cover "
+                    "every expanded node")
+            path_nodes = self.paths.to(device).unsqueeze(0).expand(B, -1, -1)
+            tgt_cache, max_kv_t = _pad_cache_batch(
+                tgt_keys, tgt_values, batch_idx, kv_lens)
+            assert max_kv_t == max_kv
+            pos = a_t.view(B, 1) + 1 + depths.view(1, -1)
+            tree_mask = self._target_mask_batch(
+                kv_lens, max_kv, parents, device, self.target_model.dtype)
+            with torch.no_grad():
+                tgt_out = self.target_model(
+                    input_ids=tokens,
+                    attention_mask=tree_mask,
+                    position_ids=pos,
+                    past_key_values=tgt_cache,
+                    use_cache=False,
+                    return_dict=True,
                 )
-                self._srsd_cache_skipped = (
-                    float(row_hit.float().sum().item()) if use_bank else 0.0)
-                # Insert verified paths into the online bank (top-m).
-                if use_bank and ctx_keys is not None:
-                    for b in range(B):
-                        if bool(row_hit[b].item()):
-                            continue
-                        ctx = ctx_keys[b]
-                        full_to_u = {}
-                        for j in range(M):
-                            if bool(valid_u[b, j]):
-                                full_to_u[int(gather_index[b, j].item())] = j
-                        for ki in range(k_paths):
-                            key = path_key(ctx, path_toks[b, ki])
-                            cols = []
-                            ok = True
-                            for d in range(gamma):
-                                live_n = int(path_nodes[b, ki, d].item())
-                                j = full_to_u.get(live_n)
-                                if j is None:
-                                    ok = False
-                                    break
-                                cols.append(j)
-                            if not ok:
-                                continue
-                            full = torch.stack(
-                                [tgt_node[b, j] for j in cols], dim=0)
-                            ids_c, logits_c = bank.pack_from_full(
-                                full, path_toks[b, ki])
-                            bank.put(key, ids_c, logits_c)
-            tokens, parents, depths = tok_u, union_parents, depths_u
-            drf_node, N = drf_u, M
-            node_mask = valid_u
+            tgt_tree = tgt_out.logits.float()
+            del tgt_out
+            has_parent = parents >= 0
+            gathered = tgt_tree.gather(
+                1, parents.clamp(min=0).unsqueeze(-1).expand(
+                    B, N, tgt_tree.size(-1)))
+            tgt_node = torch.where(
+                has_parent.unsqueeze(-1),
+                gathered,
+                tgt_root.unsqueeze(1).expand(B, N, -1),
+            )
+            node_mask = torch.ones(B, N, dtype=torch.bool, device=device)
+            self._srsd_cache_skipped = 0.0
             tgt_tree = None
         else:
             tgt_cache, max_kv_t = _pad_cache_batch(
@@ -1862,17 +2121,146 @@ class SmallLMTreeV2Model(nn.Module):
                 eal = longest_path_from_accept(accept, parents)
             n_report = int(N)
         elif eal_mode == "sample_rsd":
-            # Train: dense residual TV (Chain al_tv analogue under RSD).
-            # Log: analytic RSD E[L|tree] on the path-topk union (eval metric).
-            eal_loss = -sampled_tree_dense_tv_eal(
+            # Train objective selectable via model.sample_rsd_objective:
+            #   "slide_dense": live a slide + λ·(β-α)  [overfit PASS; 40k FAIL]
+            #   "slide_reach_sg": live a accept + a.detach() reject [40k −0.118]
+            #   "slide_frac": a_μ=μ·a+(1-μ)·a.detach() accept; reach stopgrad
+            #   "path_tv_sib": main sibling Chain-TV α; later siblings live a
+            #   "path_frac_sib": main sibling a_μ=μ·a+(1-μ)·â; later live a
+            #   "mix_slide_beta": (1-μ)·slide_dense + μ·struct_beta_ad
+            #   "rsd_beta": EAL_rsd + μ·struct_beta_ad
+            obj = str(getattr(self, "sample_rsd_objective", "slide_reach_sg")).lower()
+            dense_coef = float(getattr(self, "sample_rsd_dense_coef", 1.0))
+            mix_coef = float(getattr(self, "sample_rsd_mix_coef", 0.3))
+            first_w = float(getattr(self, "sample_rsd_path_w", mix_coef))
+            eal_cond, _P_node = sampled_tree_rsd_eal(
                 tokens, tgt_node, drf_node, parents, temperature=T,
-                node_mask=node_mask).mean()
-            with torch.no_grad():
-                eal_cond, _P_node = sampled_tree_rsd_eal(
+                node_mask=node_mask)
+            eal_rsd = eal_cond.mean()
+            if obj in ("path_tv_sib", "path_tv", "tv_sib"):
+                eal_loss = -sampled_tree_path_tv_sib_eal(
                     tokens, tgt_node, drf_node, parents, temperature=T,
-                    node_mask=node_mask)
-            eal = eal_cond.mean()
+                    node_mask=node_mask, dense_coef=dense_coef,
+                    first_w=first_w).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("path_frac_sib", "frac_sib", "path_frac"):
+                eal_loss = -sampled_tree_path_frac_sib_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask, dense_coef=dense_coef,
+                    mix_coef=mix_coef).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("slide_reach_sg", "reach_sg"):
+                eal_loss = -sampled_tree_slide_reach_sg_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask, dense_coef=dense_coef).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("slide_frac", "frac_slide", "frac"):
+                eal_loss = -sampled_tree_slide_frac_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask, dense_coef=dense_coef,
+                    mix_coef=mix_coef).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("mix_slide_beta", "mix"):
+                eal_slide = sampled_tree_slide_dense_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask, dense_coef=dense_coef).mean()
+                eal_beta = sampled_tree_struct_beta_ad_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal_loss = -((1.0 - mix_coef) * eal_slide + mix_coef * eal_beta)
+                eal = eal_rsd.detach()
+            elif obj in ("rsd_beta", "rsd_beta_ad"):
+                eal_beta = sampled_tree_struct_beta_ad_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal_loss = -(eal_rsd + mix_coef * eal_beta)
+                eal = eal_rsd.detach()
+            elif obj in ("safe_slide", "tv_slide", "slide_safe"):
+                eal_loss = -sampled_tree_safe_slide_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask, dense_coef=dense_coef).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("struct_beta_ad", "beta_ad"):
+                eal_loss = -sampled_tree_struct_beta_ad_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("struct_dense", "sib_dense", "struct"):
+                eal_loss = -sampled_tree_struct_dense_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("slide_dense", "rsd_dense", "slide_plus"):
+                eal_loss = -sampled_tree_slide_dense_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask, dense_coef=dense_coef).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("dense_on_a", "beta_on_a", "dense_a"):
+                eal_loss = -sampled_tree_dense_on_a_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("rsd_tv", "slide_tv", "rsd_aux"):
+                eal_tv = sampled_tree_dense_tv_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal_loss = -(eal_rsd + dense_coef * eal_tv)
+                eal = eal_rsd.detach()
+            elif obj in ("dense_tree", "dense_branch", "rsd_branch", "branch",
+                         "hybrid_beta"):
+                eal_loss = -sampled_tree_dense_tree_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("dense_tv", "altv", "tv"):
+                eal_loss = -sampled_tree_dense_tv_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("width", "al_tree", "finite_k"):
+                eal_loss = -sampled_tree_width_eal(
+                    tokens, tgt_node, drf_node, parents, temperature=T,
+                    node_mask=node_mask).mean()
+                eal = eal_rsd.detach()
+            elif obj in ("minpq", "drafted", "topk_tv"):
+                tok_idx = tokens.long().unsqueeze(-1)
+                p_node = torch.softmax(tgt_node / T, dim=-1).gather(
+                    -1, tok_idx).squeeze(-1)
+                q_node = torch.softmax(drf_node / T, dim=-1).gather(
+                    -1, tok_idx).squeeze(-1)
+                if node_mask is not None:
+                    p_node = p_node * node_mask.float()
+                    q_node = q_node * node_mask.float()
+                alpha = torch.minimum(p_node.detach(), q_node)
+                eal_loss = -tree_path_sum_eal(alpha, parents).mean()
+                eal = eal_rsd.detach()
+            else:
+                eal_loss = -eal_rsd
+                eal = eal_rsd.detach()
             n_report = float(node_mask.float().sum(dim=-1).mean().item())
+            # Per-path EAL: sum of RSD accept mass on the nodes of that kept
+            # path. Variance is across the path_topk paths of one tree.
+            # path order follows draft-score topk, index 0 = best path.
+            path_p = _P_node.gather(
+                1, path_nodes.reshape(B, -1)).view(B, path_nodes.size(1), gamma)
+            path_eal = path_p.sum(dim=-1)
+            path_var = path_eal.var(dim=-1, unbiased=False)
+            if path_eal_var_coef:
+                eal_loss = eal_loss + float(path_eal_var_coef) * path_var.mean()
+            path_std = path_var.detach().sqrt().mean()
+            with torch.no_grad():
+                hit = tgt_node.argmax(dim=-1).eq(tokens)
+                path_hit = hit.gather(
+                    1, path_nodes.reshape(B, -1)).view(B, path_nodes.size(1), gamma)
+                hard_al = path_hit.float().cumprod(dim=-1).sum(dim=-1)
+                path_stats = torch.cat([
+                    path_eal.detach().mean(dim=0),
+                    hard_al.mean(dim=0),
+                    torch.stack([
+                        path_var.detach().mean(),
+                        hard_al.var(dim=-1, unbiased=False).mean(),
+                    ]),
+                ])
         elif eal_mode == "sample_cover":
             # One target draw per slot, siblings mutually exclusive. The cover
             # of a slot is c = 1 - sum_v p(v) (1-q(v))^k with k equal to that
@@ -2126,9 +2514,10 @@ class SmallLMTreeV2Model(nn.Module):
             "eal": eal,
             "eal_loss": eal_loss,
             "n_nodes": n_report,
-            "path_std": (path_std if eal_mode in ("greedy_topk", "top4_kl_eal")
-                         else None),
-            "path_stats": path_stats if eal_mode == "top4_kl_eal" else None,
+            "path_std": (path_std if eal_mode in (
+                "greedy_topk", "top4_kl_eal", "sample_rsd") else None),
+            "path_stats": path_stats if eal_mode in (
+                "top4_kl_eal", "sample_rsd") else None,
         }
         if eal_mode == "sample_rsd":
             bank = getattr(self, "_srsd_tgt_bank", None)
@@ -2805,7 +3194,7 @@ class SmallLMTreeV2Model(nn.Module):
         anchor_group = []
         n_groups = 0
         for b in range(B):
-            valid = (loss_mask[b] == 1).nonzero(as_tuple=True)[0]
+            valid = predictor_anchor_positions(loss_mask[b])
             if len(valid) == 0:
                 continue
             k = min(n_anchors, int(valid.numel()))

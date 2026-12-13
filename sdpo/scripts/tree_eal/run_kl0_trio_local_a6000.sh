@@ -14,7 +14,8 @@ REPO=${REPO:-/home/lls/workspace/Cerebras_SD}
 ROOT=${ROOT:-/mnt/ssd_ext/lls/cerebras_sd}
 PY=${PY:-/mnt/ssd_ext/xth/conda_envs/longreason/bin/python}
 DS=${DS:-/mnt/ssd_ext/xth/conda_envs/longreason/bin/deepspeed}
-SGL_PY=${SGL_PY:-/mnt/ssd_ext/lls/cerebras_sd/sglang_env/bin/python}
+# 0.5.21 sglang_env needs CUDA13; A6000 box uses cu128-compatible 0.5.10 env.
+SGL_PY=${SGL_PY:-/mnt/ssd_ext/lls/cerebras_sd/sglang_cu128/bin/python}
 
 BASE=${BASE:-$ROOT/models/qwen3-8b}
 DRAFT=${DRAFT:-$ROOT/models/Qwen3-0.6B}
@@ -124,9 +125,15 @@ train_one () {
   local NTRAIN
   NTRAIN=$(wc -l < "$MIX")
   local DS_CFG=$SAVE/ds_train.json
+  # Skip if a finished HF draft already exists (resume-friendly).
+  if [ -f "$SAVE/hf_epoch_$((NUM_EPOCHS-1))/config.json" ] || [ -f "$SAVE/hf_epoch_1/config.json" ]; then
+    echo "[train] skip $TAG (hf ckpt present) $(date -Is)" | tee -a "$LOG/orchestrator.log"
+    return 0
+  fi
   rm -rf "$SAVE"; mkdir -p "$SAVE"
   make_ds "$DS_CFG" "$METHOD" "$NGPU" "$NTRAIN"
   echo "[train] $TAG method=$METHOD gpus=$GPUS $(date -Is)" | tee -a "$LOG/orchestrator.log"
+  local rc=0
   case "$METHOD" in
     tree_eal)
       "$DS" --master_port "$PORT" --include "localhost:$GPUS" \
@@ -140,7 +147,7 @@ train_one () {
         --n_anchors 4 --anchor_chunk 2 \
         --lr "$LR" --max_len "$MAX_LEN" --num_epochs "$NUM_EPOCHS" \
         --save_every_steps 0 --seed "$SEED" \
-        > "$LOG/${TAG}_train.log" 2>&1
+        > "$LOG/${TAG}_train.log" 2>&1 || rc=$?
       ;;
     chain_eal)
       "$DS" --master_port "$PORT" --include "localhost:$GPUS" \
@@ -153,7 +160,7 @@ train_one () {
         --T_max 0.1 --T_min 0.1 --prob_T_max 1.0 --prob_T_min 1.0 \
         --gamma 7 --lr "$LR" --max_len "$MAX_LEN" --num_epochs "$NUM_EPOCHS" \
         --seed "$SEED" \
-        > "$LOG/${TAG}_train.log" 2>&1
+        > "$LOG/${TAG}_train.log" 2>&1 || rc=$?
       ;;
     kl)
       "$DS" --master_port "$PORT" --include "localhost:$GPUS" \
@@ -166,11 +173,12 @@ train_one () {
         --T_max 0.1 --T_min 0.1 --prob_T_max 1.0 --prob_T_min 1.0 \
         --gamma 7 --lr "$LR" --max_len "$MAX_LEN" --num_epochs "$NUM_EPOCHS" \
         --seed "$SEED" \
-        > "$LOG/${TAG}_train.log" 2>&1
+        > "$LOG/${TAG}_train.log" 2>&1 || rc=$?
       ;;
     *) echo "bad METHOD=$METHOD"; exit 2 ;;
   esac
-  echo "[train] $TAG exit=$? $(date -Is)" | tee -a "$LOG/orchestrator.log"
+  echo "[train] $TAG exit=$rc $(date -Is)" | tee -a "$LOG/orchestrator.log"
+  return "$rc"
 }
 
 strip_chain () {
@@ -203,16 +211,27 @@ PY
 
 find_hf_draft () {
   local SAVE=$1
-  for d in "$SAVE"/hf_epoch_* "$SAVE"/hf_mid; do
-    [ -d "$d" ] && [ -f "$d/config.json" ] && echo "$d" && return 0
+  local best="" d
+  # Prefer the latest hf_epoch_N (numeric), then hf_mid.
+  for d in "$SAVE"/hf_epoch_*; do
+    [ -d "$d" ] && [ -f "$d/config.json" ] || continue
+    best=$d
   done
+  if [ -n "$best" ]; then echo "$best"; return 0; fi
+  if [ -d "$SAVE/hf_mid" ] && [ -f "$SAVE/hf_mid/config.json" ]; then
+    echo "$SAVE/hf_mid"; return 0
+  fi
+  # Chain/KL save state_N with pytorch_model.bin — strip to plain HF draft.
+  best=""
   for d in "$SAVE"/state_[0-9]*; do
     case "$d" in *_stripped) continue ;; esac
-    if [ -d "$d" ] && [ -f "$d/config.json" ]; then
-      strip_chain "$d" "${d}_stripped"
-      echo "${d}_stripped"; return 0
-    fi
+    [ -d "$d" ] && [ -f "$d/config.json" ] || continue
+    best=$d
   done
+  if [ -n "$best" ]; then
+    strip_chain "$best" "${best}_stripped"
+    echo "${best}_stripped"; return 0
+  fi
   return 1
 }
 
@@ -241,10 +260,13 @@ eval_sglang () {
 
 train_all () {
   [ -f "$MIX" ] || { echo "MISSING $MIX — run prep first"; exit 1; }
-  # Tree on 1,2,3; then chain jobs on GPU 0 (serial) to avoid OOM.
+  # Tree on 1,2,3; chain+KL serial on free GPU (default 0). Wait briefly so
+  # prior DeepSpeed teardown releases VRAM before the next job.
   train_one tree_eal kl0_tree_eal_mix "1,2,3" 29731
-  train_one chain_eal kl0_chain_eal_mix "0" 29732
-  train_one kl kl0_pure_kl_mix "0" 29733
+  sleep 20
+  train_one chain_eal kl0_chain_eal_mix "${CHAIN_GPU:-0}" 29732
+  sleep 20
+  train_one kl kl0_pure_kl_mix "${CHAIN_GPU:-0}" 29733
 }
 
 eval_all () {

@@ -185,6 +185,8 @@ def baseline_chain_decode(target_model, draft_model, input_ids,
       'greedy' — argmax(target) == draft_token
       'simple' — r ≤ p_target(draft_token)
       'ratio'  — r ≤ p_target(token) / p_draft(token)   (exact rejection sampling)
+      'eagle'  — greedy draft, one-hot q: accept iff r ≤ p_target(token);
+                 rejection zeros that token and renormalizes the residual
     """
     device = input_ids.device
     tdtype = next(target_model.parameters()).dtype
@@ -245,7 +247,7 @@ def baseline_chain_decode(target_model, draft_model, input_ids,
                     next_tok = logits.argmax(-1, keepdim=True)
                     # Include rsd/exclusive: baseline remaps them to ratio and
                     # needs real p_draft, not a dummy 1.0.
-                    if verify_mode in ('ratio', 'ratio_fix', 'rsd', 'exclusive'):
+                    if verify_mode in ('ratio', 'ratio_fix', 'rsd', 'exclusive', 'eagle'):
                         d_probs = torch.softmax(logits / T_d, dim=-1)
                         p_draft_at = d_probs[0, next_tok[0, 0]].item()
                         if need_full_probs:
@@ -298,6 +300,9 @@ def baseline_chain_decode(target_model, draft_model, input_ids,
         # does not leave n_accepted unset.
         if eff_verify in ('rsd', 'exclusive'):
             eff_verify = 'ratio'
+        # Greedy chain draft is deterministic, so EAGLE uses q=1 on the drafted
+        # token. Accept with p_target, and on rejection sample the residual
+        # after zeroing that token. This is not the softmax-q ratio rule.
         draft_cpu = draft_tokens[0].cpu().tolist()
         n_accepted = 0
         if eff_verify == 'greedy':
@@ -309,6 +314,29 @@ def baseline_chain_decode(target_model, draft_model, input_ids,
                 else:
                     break
             correction = t_argmax[n_accepted].view(1, 1)
+        elif eff_verify == 'eagle':
+            T_v = max(temperature, 1e-6)
+            t_probs = torch.softmax(t_out.logits[0].float() / T_v, dim=-1)
+            if target_top_k > 0:
+                tv, ti = t_probs.topk(target_top_k, dim=-1)
+                tn = tv / tv.sum(-1, keepdim=True).clamp(min=1e-20)
+                t_probs = torch.zeros_like(t_probs).scatter_(-1, ti, tn)
+            residual = None
+            for i in range(gamma):
+                tok = draft_cpu[i]
+                if random.random() <= t_probs[i, tok].item():
+                    n_accepted += 1
+                    residual = None
+                else:
+                    residual = t_probs[i].clone()
+                    residual[tok] = 0
+                    mass = residual.sum()
+                    residual = residual / mass if float(mass.item()) > 0 else t_probs[i]
+                    break
+            if residual is None:
+                correction = torch.multinomial(t_probs[n_accepted], 1).view(1, 1)
+            else:
+                correction = torch.multinomial(residual, 1).view(1, 1)
         elif eff_verify == 'simple':
             T_v = max(temperature, 1e-6)
             t_probs = torch.softmax(t_out.logits[0].float() / T_v, dim=-1)
@@ -410,6 +438,8 @@ def main():
     parser.add_argument('--base-model-path', required=True)
     parser.add_argument('--draft-model-path', required=True)
     parser.add_argument('--bench-name', default='mt_bench')
+    parser.add_argument('--data-dir', default='data',
+                        help='Directory containing <bench>/question.jsonl')
     parser.add_argument('--gamma', type=int, default=5, help='Tree depth')
     parser.add_argument('--top-k', default='5',
                         help='Branching factor per tree node. Either int '
@@ -461,7 +491,7 @@ def main():
                              'training); off-union siblings do not consume residual mass.')
     parser.add_argument('--verify-mode',
                         choices=['auto', 'greedy', 'simple', 'ratio', 'ratio_full',
-                                 'exclusive', 'rsd'],
+                                 'exclusive', 'rsd', 'eagle'],
                         default='auto',
                         help='Target verify rule: auto=greedy if T=0 else simple; '
                              'greedy=argmax match; simple=r ≤ p_t; ratio=r ≤ p_t/p_d; '
@@ -469,7 +499,9 @@ def main():
                              '(exact SpecDec correction); exclusive=one draw from p per '
                              'slot, siblings mutually exclusive; '
                              'rsd=residual sibling verify on the path-topk union '
-                             '(matches sample_rsd training; use --path-topk 4).')
+                             '(matches sample_rsd training; use --path-topk 4); '
+                             'eagle=greedy-draft one-hot q, accept r ≤ p_target, '
+                             'reject zeros that token (EAGLE).')
     args = parser.parse_args()
 
     # Parse top_k (int or comma-separated list)
@@ -478,7 +510,8 @@ def main():
     else:
         args.top_k = int(args.top_k)
 
-    benches = ['mt_bench', 'gsm8k', 'humaneval', 'qa', 'sum', 'alpaca', 'aime'] \
+    benches = ['mt_bench', 'gsm8k', 'humaneval', 'math500', 'mbpp',
+               'qa', 'sum', 'alpaca', 'aime'] \
         if args.bench_name == 'all' else \
         [b.strip() for b in args.bench_name.split(',') if b.strip()]
 
@@ -536,7 +569,7 @@ def main():
     all_results = {}
 
     for bench in benches:
-        questions = load_questions(bench)
+        questions = load_questions(bench, data_dir=args.data_dir)
         if not questions:
             continue
         if args.num_samples is not None:

@@ -80,14 +80,15 @@ parser.add_argument('--eal_mode', type=str, default='budget',
                          'loss = -sum over nodes of prod α along the path. '
                          'Logged accept length is one realized eval-rule draw. '
                          'Eval with --draft-mode sample --verify-mode ratio. '
-                         'sample_rsd: online Sampled tree EAL. Draft samples '
-                         'the full tree, keeps --path_topk draft-score paths, '
-                         'target verifies ONLY that pruned union. '
-                         'Train loss = dense residual TV '
-                         '(β=Σ_v min(u_v,q_v) under RSD residual; Chain '
-                         'al_tv analogue; no RL). Logged metric = analytic '
-                         'RSD E[L]. loss = anchor_kl_coef*KL + '
-                         'eal_aux_coef*(-dense_tv). '
+                         'sample_rsd: online Sampled tree EAL. Draft expands '
+                         'the full tree and target verifies every node. '
+                         'Train EAL is the full-tree residual accept length. '
+                         '--path_topk is used by eval, not by this train loss. '
+                         'Default train loss = analytic RSD E[L] '
+                         '(matches HF --verify-mode rsd). Optional '
+                         '--sample_rsd_objective dense_tv uses Chain-al_tv '
+                         'analogue under residual instead. '
+                         'loss = anchor_kl_coef*KL + eal_aux_coef*(-E[L]). '
                          'Eval with --draft-mode sample --verify-mode rsd. '
                          'sample_rsd_offline: draft resamples a tree and keeps '
                          '--path_topk paths; a path is used only if its token '
@@ -143,7 +144,31 @@ parser.add_argument('--n_draws', type=int, default=2,
                     help='Independent tree draws per anchor. sample_anyk '
                          'auto-bumps to >=2 when eal_score_coef!=0 so the '
                          'within-anchor score-function baseline is live. '
-                         'sample_rsd ignores this for the loss (dense_tv).')
+                         'Unused by sample_rsd.')
+parser.add_argument('--sample_rsd_objective', type=str, default='rsd',
+                    choices=['path_frac_sib', 'path_tv_sib', 'slide_frac',
+                             'slide_reach_sg', 'mix_slide_beta', 'rsd_beta',
+                             'slide_dense', 'safe_slide', 'struct_beta_ad',
+                             'struct_dense', 'dense_on_a', 'rsd_tv',
+                             'dense_tree', 'dense_branch', 'rsd', 'dense_tv',
+                             'width', 'minpq'],
+                    help='sample_rsd train loss. Default rsd optimizes the '
+                         'analytic residual E[L] that eval walks. '
+                         'path_frac_sib / path_tv_sib / slide_frac are '
+                         'surrogates; the logged metric stays analytic RSD E[L].')
+parser.add_argument('--sample_rsd_dense_coef', type=float, default=1.0,
+                    help='λ for slide_* undrafted (β-α) bonus or rsd_tv weight.')
+parser.add_argument('--sample_rsd_mix_coef', type=float, default=0.5,
+                    help='μ for slide_frac / path_frac_sib (live-a fraction) '
+                         'or mix_slide_beta / rsd_beta dense weight.')
+parser.add_argument('--sample_rsd_path_w', type=float, default=2.0,
+                    help='Depth-0 length weight for path_tv_sib.')
+parser.add_argument('--tree_draft_mode', type=str, default='sample',
+                    choices=['sample', 'greedy'],
+                    help='How sample_* modes expand the draft tree. '
+                         'sample = multinomial without replacement; '
+                         'greedy = top-k (matches eval --draft-mode argmax; '
+                         'avoids anti-sampling for ratio/RSD-style losses).')
 parser.add_argument('--eal_score_coef', type=float, default=0.1,
                     help='Weight of the score-function (sampling) term in '
                          'sample_anyk only. Needs --n_draws>=2 for a non-zero '
@@ -183,9 +208,12 @@ parser.add_argument('--path_eal_mean', action='store_true',
                     help='greedy_topk without weights: average the kept paths\' '
                          'chain EALs instead of summing them.')
 parser.add_argument('--path_eal_var_coef', type=float, default=0.0,
-                    help='greedy_topk: add this times the variance of the kept '
-                         'paths\' chain EALs to the loss, so all paths improve '
-                         'together. 0 disables it.')
+                    help='Add this times the variance of the kept paths\' EALs '
+                         'to the loss, so the paths improve together. '
+                         'greedy_topk / top4_kl_eal use chain EAL. '
+                         'sample_rsd uses the RSD accept mass summed along '
+                         'each kept path. 0 disables the penalty; path AL is '
+                         'still logged for sample_rsd.')
 parser.add_argument('--dense_eal_start', action='store_true',
                     help='dense_tree: average E[L] only over the windows greedy '
                          'tree decoding opens with the current draft, instead '
@@ -503,8 +531,80 @@ model.exact_batching = args.exact_batching
 model.exact_vocab_topk = args.exact_vocab_topk
 model.srsd_tgt_cache = bool(args.srsd_tgt_cache) and args.eal_mode == "sample_rsd"
 model.anchor_chunk = int(args.anchor_chunk)
+model.sample_rsd_objective = str(args.sample_rsd_objective)
+model.sample_rsd_dense_coef = float(args.sample_rsd_dense_coef)
+model.sample_rsd_mix_coef = float(args.sample_rsd_mix_coef)
+model.sample_rsd_path_w = float(args.sample_rsd_path_w)
+model.tree_draft_mode = str(args.tree_draft_mode)
+if args.eal_mode.startswith("sample"):
+    print(f"[SmallLMTreeV2] tree_draft_mode={model.tree_draft_mode}")
 if args.eal_mode == "sample_rsd":
-    print("[SmallLMTreeV2] sample_rsd loss = dense residual TV (Chain al_tv analogue)")
+    _obj = args.sample_rsd_objective
+    _lam = args.sample_rsd_dense_coef
+    _mu = args.sample_rsd_mix_coef
+    if _obj == "path_frac_sib":
+        print(f"[SmallLMTreeV2] sample_rsd loss = path_frac_sib "
+              f"(main sibling a_μ=μ·a+(1-μ)·â, later siblings live a, "
+              f"reach stopgrad, μ={_mu}, λ={_lam}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "path_tv_sib":
+        print(f"[SmallLMTreeV2] sample_rsd loss = path_tv_sib "
+              f"(main sibling â=α/q.detach() Chain-TV, later siblings live a, "
+              f"depth0_w={args.sample_rsd_path_w}, λ={_lam}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "slide_frac":
+        print(f"[SmallLMTreeV2] sample_rsd loss = slide_frac "
+              f"(a_μ=μ·a+(1-μ)·a.detach() accept, reach stopgrad, "
+              f"μ={_mu}, λ={_lam}); log metric = analytic RSD E[L]")
+    elif _obj == "slide_reach_sg":
+        print(f"[SmallLMTreeV2] sample_rsd loss = slide_reach_sg "
+              f"(live a accept, a.detach() reject, λ={_lam}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "mix_slide_beta":
+        print(f"[SmallLMTreeV2] sample_rsd loss = mix_slide_beta "
+              f"((1-μ)·slide_dense + μ·struct_beta_ad, μ={_mu}, λ={_lam}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "rsd_beta":
+        print(f"[SmallLMTreeV2] sample_rsd loss = rsd_beta "
+              f"(EAL_rsd + μ·struct_beta_ad, μ={_mu}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "safe_slide":
+        print(f"[SmallLMTreeV2] sample_rsd loss = safe_slide "
+              f"(â=α/q.detach() slide + λ·(β-α), λ={_lam}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "struct_beta_ad":
+        print("[SmallLMTreeV2] sample_rsd loss = struct_beta_ad "
+              "(β + a.detach()·EAL, reach*=(1-a.detach())); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "struct_dense":
+        print("[SmallLMTreeV2] sample_rsd loss = struct_dense "
+              "(stopgrad(a) reach + live β+α·EAL_child); "
+              "log metric = analytic RSD E[L]")
+    elif _obj == "slide_dense":
+        print(f"[SmallLMTreeV2] sample_rsd loss = slide_dense "
+              f"(a/(1-a) + λ·(β-α), λ={_lam}); log metric = analytic RSD E[L]")
+    elif _obj == "dense_on_a":
+        print("[SmallLMTreeV2] sample_rsd loss = dense_on_a "
+              "(β + a·EAL_child, reach*=(1-a)); log metric = analytic RSD E[L]")
+    elif _obj == "rsd_tv":
+        print(f"[SmallLMTreeV2] sample_rsd loss = rsd_tv "
+              f"(-EAL_rsd - λ·EAL_dense_tv, λ={_lam}); "
+              "log metric = analytic RSD E[L]")
+    elif _obj in ("dense_tree", "dense_branch"):
+        print("[SmallLMTreeV2] sample_rsd loss = dense_tree "
+              "(legacy hybrid β-reach); log metric = analytic RSD E[L]")
+    elif _obj == "dense_tv":
+        print("[SmallLMTreeV2] sample_rsd loss = dense residual TV "
+              "(legacy full-vocab); log metric = analytic RSD E[L]")
+    elif _obj == "width":
+        print("[SmallLMTreeV2] sample_rsd loss = finite drafted width "
+              "(any-accept minpq); log metric = analytic RSD E[L]")
+    elif _obj == "minpq":
+        print("[SmallLMTreeV2] sample_rsd loss = drafted minpq path-sum; "
+              "log metric = analytic RSD E[L]")
+    else:
+        print("[SmallLMTreeV2] sample_rsd loss = analytic RSD E[L] "
+              "(ratio; anti-samples at fixed draft tokens)")
     if model.anchor_chunk > 0:
         print(f"[SmallLMTreeV2] anchor_chunk={model.anchor_chunk} "
               f"(n_anchors={args.n_anchors})")
@@ -884,6 +984,9 @@ for epoch in range(start_epoch, args.num_epochs):
             }
             if "path_eal_std" in metrics:
                 row["path_eal_std"] = metrics["path_eal_std"]
+            if "path_eal_var" in metrics:
+                row["path_eal_var"] = metrics["path_eal_var"]
+                row["path_al_var"] = metrics["path_al_var"]
             for key in ("dense_eal", "dense_var", "dense_hard_al",
                         "eal_gn_coef", "gnorm_kl", "gnorm_eal", "windows_per_seq",
                         "exact_al_at_starts", "exact_al_all_pos",
@@ -903,6 +1006,13 @@ for epoch in range(start_epoch, args.num_epochs):
                           f"  cache_n={int(row.get('tgt_cache_size', 0))}")
             if "match_rate" in row:
                 extra += f"  match={row['match_rate']:.2f}"
+            if "path_eal_var" in row:
+                extra += (f"  path_var={row['path_eal_var']:.4f}"
+                          f"  path_al_var={row['path_al_var']:.4f}")
+                for i in range(1, 9):
+                    if f"path{i}_al" in row:
+                        extra += f"  p{i}_eal={row[f'path{i}_eal']:.3f}"
+                        extra += f" p{i}_al={row[f'path{i}_al']:.3f}"
             print(f"  step {global_step} epoch {epoch} | "
                   f"loss={row['loss']:.4f}  eal_loss={row['eal_loss']:.4f}  "
                   f"dense_loss={metrics['dense_loss']:.4f}  "

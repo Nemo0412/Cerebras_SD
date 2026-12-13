@@ -1180,9 +1180,12 @@ def build_draft_tree_incremental(
             topk_s, topk_i = log_probs.topk(n_roots, dim=-1)
             roots_tok = topk_i[0].tolist()
             roots_sc = topk_s[0].tolist()
-            if need_probs:
+            # RSD needs full parent dists even for greedy (argmax) draft trees.
+            if need_probs or keep_dists:
                 probs_root_T = F.softmax(last_logits / T_draft, dim=-1)
                 p_at = probs_root_T[0, topk_i[0]].tolist()
+                if keep_dists:
+                    parent_dists[-1] = (probs_root_T, 0)
             else:
                 p_at = [1.0] * n_roots
         for r in range(n_roots):
@@ -1271,9 +1274,12 @@ def build_draft_tree_incremental(
                         parent_dists[leaf_idx] = (probs_leaves, li)
             else:
                 topk_s, topk_i = new_lp.topk(k_this, dim=-1)
-                if need_probs:
+                if need_probs or keep_dists:
                     probs_T = F.softmax(new_logits / T_draft, dim=-1)
                     cand_probs = probs_T.gather(1, topk_i)
+                    if keep_dists:
+                        for li, leaf_idx in enumerate(leaf_indices):
+                            parent_dists[leaf_idx] = (probs_T, li)
                 else:
                     cand_probs = torch.ones_like(topk_s)
 
@@ -1350,6 +1356,10 @@ def verify_tree_step(
       'rsd'    — lossless residual sibling verify: test siblings in draft-sample
                  order; after rejecting x, p <- norm(max(p-q,0)) and q drops x.
                  Requires tree.dists/ranks (build with keep_dists=True).
+      'eagle'  — greedy-draft EAGLE verify. Each proposed token is a one-hot
+                 draft, so q(x)=1. Accept iff r <= p_target(x). After rejecting
+                 x, zero p[x] and renormalize. The correction is sampled from
+                 that residual. Sibling order follows draft rank.
 
     Input  = [pending, tree.tokens], length n+1.
     Output new_tokens = [accepted_path] ++ [correction], length n_acc+1.
@@ -1468,7 +1478,66 @@ def verify_tree_step(
     if eff_verify == 'auto':
         eff_verify = 'greedy' if temperature == 0.0 else 'simple'
 
-    if eff_verify == 'rsd':
+    if eff_verify == 'eagle':
+        # Greedy draft proposes each kept token deterministically, so the draft
+        # distribution on that token is one-hot. This matches EAGLE's
+        # evaluate_posterior: accept with probability p_target(x), and on
+        # rejection set p[x]=0 and renormalize before testing the next sibling.
+        T_v = max(temperature, 1e-6)
+        probs = torch.softmax(logits / T_v, dim=-1)
+        children = [[] for _ in range(n)]
+        roots = []
+        for i in range(n):
+            p = parents_cpu[i]
+            if p < 0:
+                roots.append(i)
+            else:
+                children[p].append(i)
+        if path_topk and path_topk > 0:
+            keep = set()
+            for path in paths:
+                keep.update(path)
+            roots = [i for i in roots if i in keep]
+            for p_i in range(n):
+                if children[p_i]:
+                    children[p_i] = [i for i in children[p_i] if i in keep]
+        ranks = getattr(tree, 'ranks', None) or list(range(n))
+        cur, best_path = -1, []
+        rejected = False
+        while True:
+            kids = roots if cur < 0 else children[cur]
+            slot = 0 if cur < 0 else 1 + cur
+            p = probs[slot].clone()
+            acc = None
+            rejected = False
+            seen = set()
+            if kids:
+                for i in sorted(kids, key=lambda c: ranks[c]):
+                    x = tree_tokens_cpu[i]
+                    if x in seen:
+                        continue
+                    seen.add(x)
+                    # q(x)=1 for a deterministic proposal
+                    if random.random() <= float(p[x].item()):
+                        acc = i
+                        break
+                    p[x] = 0
+                    mass = p.sum()
+                    if float(mass.item()) > 0:
+                        p = p / mass
+                    rejected = True
+            if acc is None:
+                sample_p = p if rejected else probs[slot]
+                correction = torch.multinomial(sample_p, 1).view(1, 1)
+                break
+            best_path.append(acc)
+            cur = acc
+        best_accepted = len(best_path)
+        if best_accepted > 0:
+            accepted_toks = tree.tokens[best_path].unsqueeze(0)
+        else:
+            accepted_toks = torch.empty(1, 0, dtype=torch.long, device=device)
+    elif eff_verify == 'rsd':
         # Lossless residual sibling verification matching Sampled-tree EAL.
         # When path_topk>0, only residual-test nodes on the kept top-k paths
         # (same pruned union as sample_rsd training). Off-union siblings are

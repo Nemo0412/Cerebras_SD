@@ -1497,6 +1497,75 @@ def dpace_loss(drf_hidden, tgt_hidden, drf_head, tgt_head, loss_mask, gamma,
     return (nll * W * mf).sum() / (mf.sum() + 1e-8)
 
 
+def _position_window_weights(smooth, mask, gamma):
+    """Detached D-PACE/D-PAL position weights. smooth/mask [B, L]: a block of gamma
+    positions opens at every supervised s; block position j gets
+    w_j = sum_{d >= j} prod_{i <= d} smooth_{s+i}. Positions past the end end the
+    block; unsupervised positions inside it get no weight and factor 1, as in
+    dpace_loss. Returns W [B, L] = sum over the blocks covering each position."""
+    B, L = smooth.shape
+    mf = mask.float()
+    sp = F.pad(smooth, (0, gamma), value=1.0)
+    vp = F.pad(mf, (0, gamma))
+    sw = torch.stack([sp[:, j:j + L] for j in range(gamma)], -1)
+    vw = torch.stack([vp[:, j:j + L] for j in range(gamma)], -1)
+    pre = torch.cumprod(sw, -1) * vw
+    w = pre.flip(-1).cumsum(-1).flip(-1) * vw * mf.unsqueeze(-1)
+    W = torch.zeros_like(smooth)
+    for j in range(gamma):
+        W[:, j:] += w[:, :L - j, j]
+    return W
+
+
+def _dpal_chunk(dz, tz, y, T, local):
+    lq = F.log_softmax(dz.float() / T, dim=-1)
+    with torch.no_grad():
+        lp = F.log_softmax(tz.float() / T, dim=-1)
+        p = lp.exp()
+    q = lq.exp()
+    alpha = torch.minimum(p, q).sum(-1)
+    if local == "kl":
+        ell = (p * (lp - lq)).sum(-1)
+    elif local == "la":
+        ell = -torch.log(alpha.clamp(min=1e-8))
+    elif local == "ce":
+        ell = -lq.gather(-1, y.unsqueeze(-1)).squeeze(-1)
+    elif local == "renyi":
+        ell = -2.0 * torch.log(torch.exp(0.5 * (lp + lq)).sum(-1).clamp(min=1e-8))
+    else:
+        raise ValueError(f"unknown D-PAL local loss {local!r}")
+    return ell, alpha.detach()
+
+
+def dpal_loss(drf_logits, tgt_logits, loss_mask, gamma, rho=0.3, local="kl",
+              temperature=1.0, labels=None, chunk=256):
+    """D-PAL (arXiv 2610.28355): D-PACE's position weights with the point-mass
+    confidence q(y*) replaced by the overlap alpha_t = sum_v min(p_t, q_t) with the
+    full target distribution, s_t = rho + (1 - rho) alpha_t, detached weights
+    w_j = sum_{d >= j} prod_{i <= d} s_i, loss = sum_j w_j l_j per supervised token.
+    l: kl = KL(p || q), la = -log alpha, ce = -log q(y*) (labels), renyi = Renyi-1/2.
+    Same layout as dpace_loss: row t of drf_logits / tgt_logits predicts token
+    t + 1, supervised where loss_mask[:, t + 1]. With a one-hot p on the target
+    argmax, local='la', T=1 and rho equal to dpace_loss's alpha, it equals dpace_loss."""
+    from torch.utils.checkpoint import checkpoint
+    mask = loss_mask[:, 1:].bool()
+    dz, tz = drf_logits[:, :-1], tgt_logits[:, :-1]
+    L = dz.size(1)
+    T = max(float(temperature), 1e-6)
+    y = (labels[:, 1:] if labels is not None
+         else torch.zeros(dz.shape[:2], dtype=torch.long, device=dz.device))
+    parts = [checkpoint(_dpal_chunk, dz[:, s:s + chunk], tz[:, s:s + chunk], y[:, s:s + chunk],
+                        T, local, use_reentrant=False) for s in range(0, L, chunk)]
+    ell = torch.cat([p[0] for p in parts], 1)
+    alpha = torch.cat([p[1] for p in parts], 1)
+    mf = mask.float()
+    with torch.no_grad():
+        smooth = torch.where(mask, rho + (1 - rho) * alpha, torch.ones_like(alpha))
+        W = _position_window_weights(smooth, mask, gamma)
+    loss = (ell * W * mf).sum() / (mf.sum() + 1e-8)
+    return loss, (alpha * mf).sum() / (mf.sum() + 1e-8)
+
+
 def chain_style_tree_eal(draft_logits, target_logits, tokens, parents, valid,
                          temperature):
     """loss = -E[L] along the single target-token chain.

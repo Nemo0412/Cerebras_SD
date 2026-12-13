@@ -1,15 +1,21 @@
 """Tree speculative-decoding eval for the GDN target + GDN EAGLE draft.
 
-Protocol = eval_eagle3_tree.py (gpt-oss) / eval_small_lm_tree.py (Llama rows):
-  * sampled draft tree: each node draws k children from the draft at T without
-    replacement (draw order = sibling order); scores are cumulative draft
-    log-probs (roots at T, deeper nodes at T=1); the node budget prunes the last
-    depth by score;
+Default protocol = upstream 5test's greedy-draft EAGLE eval
+(eval_small_lm_tree.py --draft-mode argmax --verify-mode eagle --temperature 1.0
+--top-k 4,3,2,1,1,1,1 --budget 128 --path-topk 4):
+  * draft tree: each node's children are the draft's top-k; scores are cumulative
+    draft log-probs at T=1; the node budget prunes the last depth by score;
   * only the union of the path_topk best root-to-leaf paths is verified;
-  * residual sibling verify (RSD); the correction comes from the final residual, so
-    the output is target sampling at T;
-  * alpha = accepted draft tokens per round (correction not counted), first user
-    turn only, stop at max_new_tokens or EOS.
+  * EAGLE verify (one-hot q): siblings in rank order, accept x w.p. p[x], on reject
+    p[x] = 0 and renormalize; the correction is drawn from the final p.
+  The tree is a deterministic function of the context, so pruning it by draft
+  score keeps the output exactly target sampling at T.
+--draft-mode sample --verify-mode rsd is the older Llama/gpt-oss protocol
+(eval_eagle3_tree.py): children sampled at T without replacement, roots scored at
+T, residual sibling verify. It is lossless only with --path-topk 0: pruning a
+sampled tree by draft score biases the output (sdpo/scripts/gdn/test_gdn_eagle_cpu.py).
+alpha = accepted draft tokens per round (correction not counted), first user
+turn only, stop at max_new_tokens or EOS.
 --chain-baseline also runs a gamma-chain (top-k 1 per depth) with the same draft.
 --temperature 0 is greedy (top-k children, accept iff token == target argmax), the
 SpecLA paper's setting.
@@ -76,13 +82,13 @@ class Tree:
 
 
 @torch.inference_mode()
-def build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, budget, gen):
-    """Sampled (T > 0) or top-k (T == 0) draft tree for B prompts.
+def build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, budget, gen, draft_mode="argmax"):
+    """Top-k (draft_mode argmax, or T == 0) or sampled draft tree for B prompts.
     ctx_state/ctx_hid: draft context of each prompt (B rows)."""
     d = model.draft_model
     B, V = drf_root.shape
     gamma = len(top_k)
-    greedy = T <= 0
+    greedy = draft_mode == "argmax" or T <= 0
     Tq = 1.0 if greedy else T
     tr = Tree()
     q0 = torch.softmax(drf_root / Tq, dim=-1)
@@ -190,8 +196,10 @@ def union_paths(union, parents):
     return paths
 
 
-def rsd_walk(p_root, p_nodes, kids_of, q_of, tok, rank, T, rng, gen):
-    """Residual sibling verify on one prompt. Returns (accepted nodes, correction)."""
+def verify_walk(p_root, p_nodes, kids_of, q_of, tok, rank, T, rng, gen, verify="eagle"):
+    """Tree verify on one prompt. Returns (accepted nodes, correction).
+    eagle: one-hot q (top-k children); rsd: residual sibling verify (sampled children);
+    T <= 0: accept iff token == target argmax."""
     cur, path = -1, []
     while True:
         kids = kids_of(cur)
@@ -206,7 +214,18 @@ def rsd_walk(p_root, p_nodes, kids_of, q_of, tok, rank, T, rng, gen):
             continue
         p = torch.softmax(logits.float() / T, dim=-1)
         acc = None
-        if kids:
+        if kids and verify == "eagle":
+            p0 = p
+            for i in sorted(kids, key=lambda c: rank[c]):
+                x = tok[i]
+                if rng.random() <= p[x].item():
+                    acc = i
+                    break
+                p = p.clone()
+                p[x] = 0
+                s = p.sum()
+                p = p / s if s > 0 else p0
+        elif kids:
             q = q_of(cur).clone()
             for i in sorted(kids, key=lambda c: rank[c]):
                 x = tok[i]
@@ -249,7 +268,8 @@ def decode_batch(model, prompts, args, top_k, path_topk, eos_ids, seed):
         ctx_state = state_cat([r["carry"]["dst"] for r in act])
         ctx_hid = torch.cat([r["carry"]["dh"] for r in act], 0)
         drf_root = torch.stack([r["carry"]["droot"] for r in act], 0)
-        tr = build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, args.budget, gen)
+        tr = build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, args.budget, gen,
+                        getattr(args, "draft_mode", "argmax"))
         tok_cpu, sc_cpu = tr.tok.tolist(), tr.score.tolist()
         _sync(dev)
         t1 = time.time()
@@ -288,8 +308,9 @@ def decode_batch(model, prompts, args, top_k, path_topk, eos_ids, seed):
                 return tr.child_q[dep + 1][b, n - tr.depth_starts[dep]].float()
 
             p_nodes = {n: path_logits[pid, dep] for n, (pid, dep) in node_at[b].items()}
-            path, corr = rsd_walk(r["carry"]["z"], p_nodes, lambda n: kids.get(n, []), q_of,
-                                  tok_cpu[b], tr.rank[b], T, rng, gen)
+            path, corr = verify_walk(r["carry"]["z"], p_nodes, lambda n: kids.get(n, []), q_of,
+                                     tok_cpu[b], tr.rank[b], T, rng, gen,
+                                     getattr(args, "verify_mode", "eagle"))
             new = [tok_cpu[b][n] for n in path] + [corr]
             r["ids"].extend(new)
             r["new"] += len(new)
@@ -342,6 +363,7 @@ def run_bench(model, tok, prompts, args, top_k, path_topk, eos_ids, label):
             "n_questions": len(prompts), "wall_time": time.time() - t_start,
             "draft_time": t_d, "target_time": t_t, "gamma": len(top_k), "top_k": top_k,
             "budget": args.budget, "path_topk": path_topk, "temperature": args.temperature,
+            "draft_mode": args.draft_mode, "verify_mode": args.verify_mode,
             "batch_size": args.batch_size, **al_stats(all_al), "accept_lengths": all_al}
 
 
@@ -353,7 +375,9 @@ def main():
     ap.add_argument("--data-dir", default="data")
     ap.add_argument("--num-samples", type=int, default=80)
     ap.add_argument("--max-new-tokens", type=int, default=256)
-    ap.add_argument("--temperature", type=float, default=0.5)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--draft-mode", choices=["argmax", "sample"], default="argmax")
+    ap.add_argument("--verify-mode", choices=["eagle", "rsd"], default="eagle")
     ap.add_argument("--top-k", default="4,3,2,1,1,1,1")
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--path-topk", type=int, default=4)
@@ -375,7 +399,8 @@ def main():
     model.to(args.device).eval()
     model.target_model.restore_fp32_gates()
     print(f"[GDN-EVAL] aux_layers={model.aux_layers} tree top_k={top_k} budget={args.budget} "
-          f"path_topk={args.path_topk} T={args.temperature} batch={args.batch_size}", flush=True)
+          f"path_topk={args.path_topk} T={args.temperature} draft={args.draft_mode} "
+          f"verify={args.verify_mode} batch={args.batch_size}", flush=True)
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.base_model_path)
     eos_ids = {tok.eos_token_id}
@@ -411,7 +436,8 @@ def main():
                   flush=True)
         with open(out_path, "w") as f:
             json.dump({"tag": args.tag, "draft": args.draft_model_path,
-                       "protocol": "sample tree + path_topk union + RSD (eval_gdn_eagle_tree.py)",
+                       "protocol": f"{args.draft_mode} tree + path_topk union + {args.verify_mode} verify "
+                                   "(eval_gdn_eagle_tree.py)",
                        "results": results}, f, indent=2)
     print("=" * 60)
     for bench, m in results.items():

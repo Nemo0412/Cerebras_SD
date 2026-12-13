@@ -228,7 +228,6 @@ def test_eval(model):
 
     V = model.target_model.config["vocab_size"]
     T = 0.8
-    args = SimpleNamespace(temperature=T, budget=128, max_new_tokens=2)
     with torch.no_grad():
         p1 = torch.softmax(model.target_model.logits(
             model.target_model(torch.tensor([prompt]))["hidden"][:, -1])[0] / T, -1)
@@ -240,7 +239,10 @@ def test_eval(model):
     # TV of an n-sample empirical joint drawn from the true joint itself (noise floor)
     sim = torch.multinomial(joint, n, replacement=True)
     tv0 = 0.5 * (torch.bincount(sim, minlength=V * V).float() / n - joint).abs().sum().item()
-    for path_topk in (0, 2):
+    cases = [("sample", "rsd", 0), ("sample", "rsd", 2), ("argmax", "eagle", 2), ("argmax", "eagle", 0)]
+    for draft_mode, verify_mode, path_topk in cases:
+        args = SimpleNamespace(temperature=T, budget=128, max_new_tokens=2,
+                               draft_mode=draft_mode, verify_mode=verify_mode)
         counts = {}
         for rep in range(n_rep):
             rows, _, _ = ev.decode_batch(model, [prompt] * per, args, [3, 2, 1], path_topk,
@@ -253,12 +255,12 @@ def test_eval(model):
             emp[a * V + b] = c / n
         tv = 0.5 * (emp - joint).abs().sum().item()
         detail = f"(TV {tv:.4f}, sampling-noise TV {tv0:.4f}, n={n})"
-        if path_topk == 0:
-            check("9b full-tree RSD output ~ target sampling (lossless)", tv < tv0 * 1.3 + 0.01, detail)
+        if (draft_mode, path_topk) == ("sample", 2):
+            print(f"[INFO] 9c sample+rsd path_topk=2 vs target {detail} (pruning a sampled tree "
+                  "by draft score is not lossless; the old Llama/gpt-oss protocol)", flush=True)
         else:
-            print(f"[INFO] 9c path_topk={path_topk} pruned RSD vs target {detail} "
-                  "(path pruning by draft score is not lossless; same protocol as the Llama/oss evals)",
-                  flush=True)
+            check(f"9b {draft_mode}+{verify_mode} path_topk={path_topk} output ~ target (lossless)",
+                  tv < tv0 * 1.3 + 0.01, detail)
 
 
 def main():

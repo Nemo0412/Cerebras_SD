@@ -165,8 +165,8 @@ def main():
 
     # ---- H ----
     import eval_gdn_eagle_tree as ev
-    eargs = argparse.Namespace(temperature=0.5, budget=128, max_new_tokens=24, batch_size=3,
-                               seed=0, print_samples=0)
+    eargs = argparse.Namespace(temperature=1.0, budget=128, max_new_tokens=24, batch_size=3,
+                               seed=0, print_samples=0, draft_mode="argmax", verify_mode="eagle")
     eprompts = [tok(PROMPT_TEMPLATE.format(q=q_["turns"][0])).input_ids for q_ in qs[:3]]
     t0 = time.time()
     tr = ev.run_bench(model, tok, eprompts, eargs, [4, 3, 2, 1, 1, 1, 1], 4, {tok.eos_token_id}, "smoke/tree")

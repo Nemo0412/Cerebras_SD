@@ -1,19 +1,21 @@
 """Tree speculative-decoding eval for the GDN target + GDN EAGLE draft.
 
-Default protocol = upstream 5test's greedy-draft EAGLE eval
+Default protocol = greedy-draft EAGLE eval on the full tree
 (eval_small_lm_tree.py --draft-mode argmax --verify-mode eagle --temperature 1.0
---top-k 4,3,2,1,1,1,1 --budget 128 --path-topk 4):
+--top-k 4,3,2,1,1,1,1 --budget 128, no path_topk):
   * draft tree: each node's children are the draft's top-k; scores are cumulative
     draft log-probs at T=1; the node budget prunes the last depth by score;
-  * only the union of the path_topk best root-to-leaf paths is verified;
+  * every root-to-leaf path is verified (--path-topk 0); --path-topk N keeps only
+    the union of the N best paths;
   * EAGLE verify (one-hot q): siblings in rank order, accept x w.p. p[x], on reject
-    p[x] = 0 and renormalize; the correction is drawn from the final p.
-  The tree is a deterministic function of the context, so pruning it by draft
-  score keeps the output exactly target sampling at T.
+    p[x] = 0 and renormalize; the correction is drawn from the final p. Lossless
+    for any candidate set chosen without the target's randomness, so with or
+    without path_topk and for sampled trees too.
 --draft-mode sample --verify-mode rsd is the older Llama/gpt-oss protocol
 (eval_eagle3_tree.py): children sampled at T without replacement, roots scored at
 T, residual sibling verify. It is lossless only with --path-topk 0: pruning a
-sampled tree by draft score biases the output (sdpo/scripts/gdn/test_gdn_eagle_cpu.py).
+sampled tree by draft score biases RSD's residual, which assumes the candidates
+are draws from q (sdpo/scripts/gdn/test_gdn_eagle_cpu.py).
 alpha = accepted draft tokens per round (correction not counted), first user
 turn only, stop at max_new_tokens or EOS.
 --chain-baseline also runs a gamma-chain (top-k 1 per depth) with the same draft.
@@ -380,7 +382,7 @@ def main():
     ap.add_argument("--verify-mode", choices=["eagle", "rsd"], default="eagle")
     ap.add_argument("--top-k", default="4,3,2,1,1,1,1")
     ap.add_argument("--budget", type=int, default=128)
-    ap.add_argument("--path-topk", type=int, default=4)
+    ap.add_argument("--path-topk", type=int, default=0, help="0 = verify the full tree")
     ap.add_argument("--chain-baseline", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=8)
@@ -436,7 +438,9 @@ def main():
                   flush=True)
         with open(out_path, "w") as f:
             json.dump({"tag": args.tag, "draft": args.draft_model_path,
-                       "protocol": f"{args.draft_mode} tree + path_topk union + {args.verify_mode} verify "
+                       "protocol": f"{args.draft_mode} tree"
+                                   + (f" + path_topk {args.path_topk} union" if args.path_topk > 0 else " (full)")
+                                   + f" + {args.verify_mode} verify "
                                    "(eval_gdn_eagle_tree.py)",
                        "results": results}, f, indent=2)
     print("=" * 60)

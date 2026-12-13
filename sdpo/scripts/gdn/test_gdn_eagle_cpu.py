@@ -202,7 +202,7 @@ def test_forward(model):
     model.train()
     for mode in ("tf_kl", "dpace", "dpal", "gto"):
         model.draft_model.zero_grad()
-        loss, _, m = model(ids, am, lm, mode=mode, gamma=4, path_topk=2)
+        loss, _, m = model(ids, am, lm, mode=mode, gamma=4, path_topk=0)
         loss.backward()
         g = sum(p.grad.abs().sum().item() for p in model.draft_model.parameters() if p.grad is not None)
         ok = math.isfinite(loss.item()) and g > 0

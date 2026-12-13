@@ -43,7 +43,7 @@ p.add_argument("--mode", choices=["tf_kl", "dpace", "dpal", "gto"], default="tf_
 p.add_argument("--aux_layers", default="", help="e.g. 2,12,22 (scratch draft only)")
 p.add_argument("--gamma", type=int, default=7)
 p.add_argument("--top_k_per_depth", default="4,3,2,1,1,1,1", help="GTO tree")
-p.add_argument("--path_topk", type=int, default=0, help="GTO reward paths (0 = all, the full tree)")
+p.add_argument("--path_topk", type=int, default=4, help="GTO reward paths (0 = all, the full tree)")
 p.add_argument("--dpace_alpha", type=float, default=0.5)
 p.add_argument("--dpal_rho", type=float, default=0.3)
 p.add_argument("--dpal_local", choices=["kl", "la", "ce", "renyi"], default="kl")

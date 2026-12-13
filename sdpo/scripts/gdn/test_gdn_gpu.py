@@ -169,7 +169,7 @@ def main():
                                seed=0, print_samples=0, draft_mode="argmax", verify_mode="eagle")
     eprompts = [tok(PROMPT_TEMPLATE.format(q=q_["turns"][0])).input_ids for q_ in qs[:3]]
     t0 = time.time()
-    tr = ev.run_bench(model, tok, eprompts, eargs, [4, 3, 2, 1, 1, 1, 1], 0, {tok.eos_token_id}, "smoke/tree")
+    tr = ev.run_bench(model, tok, eprompts, eargs, [4, 3, 2, 1, 1, 1, 1], 4, {tok.eos_token_id}, "smoke/tree")
     ch = ev.run_bench(model, tok, eprompts, eargs, [1] * 7, 1, {tok.eos_token_id}, "smoke/chain")
     check("H eval smoke runs", tr["total_new_tokens"] >= 72 and ch["total_new_tokens"] >= 72,
           f"(tree alpha {tr['mean_alpha']:.3f}, chain {ch['mean_alpha']:.3f}, {time.time() - t0:.1f}s)")

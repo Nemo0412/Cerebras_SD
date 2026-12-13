@@ -1,7 +1,7 @@
 #!/bin/bash
-# Accept-length eval of a GDN EAGLE draft on GDN-1.3B (sdpo/eval_gdn_eagle_tree.py). Default =
-# greedy-draft EAGLE eval on the full tree: top-k 4,3,2,1,1,1,1, budget 128, no path_topk, EAGLE
-# one-hot-q verify (lossless), T=1.0, 256 new tokens, 80 prompts per bench, plus a gamma-7 chain
+# Accept-length eval of a GDN EAGLE draft on GDN-1.3B (sdpo/eval_gdn_eagle_tree.py). Default = upstream
+# 5test's greedy-draft EAGLE eval: top-k tree 4,3,2,1,1,1,1, budget 128, path_topk 4, EAGLE one-hot-q
+# verify (lossless with pruning), T=1.0, 256 new tokens, 80 prompts per bench, plus a gamma-7 chain
 # baseline. Writes <run>/eval/<NAME>_tree_<VERIFY>_t<TEMP>.json; skips finished benches on requeue.
 # Old Llama/gpt-oss protocol: DRAFT_MODE=sample VERIFY=rsd TEMP=0.5 (not lossless with path_topk>0).
 #   sbatch -J gdn_ev --export=ALL,NAME=gdn13b_kl_s0_e1,CKPT=$R/gdn13b_kl_s0/hf_epoch_1 sdpo/slurm/gdn_eagle_eval.slurm
@@ -30,7 +30,7 @@ python -u sdpo/eval_gdn_eagle_tree.py --base-model-path "$BASE" --draft-model-pa
   --bench-name "$BENCH" --data-dir "$EVAL_DATA" --num-samples "${NUM_SAMPLES:-80}" \
   --max-new-tokens "${MAX_NEW:-256}" --temperature "${TEMP:-1.0}" \
   --draft-mode "${DRAFT_MODE:-argmax}" --verify-mode "${VERIFY:-eagle}" --top-k "${TOP_K:-4,3,2,1,1,1,1}" \
-  --budget "${BUDGET:-128}" --path-topk "${PATH_TOPK:-0}" --batch-size "${BATCH:-8}" \
+  --budget "${BUDGET:-128}" --path-topk "${PATH_TOPK:-4}" --batch-size "${BATCH:-8}" \
   --chain-baseline --tag "${NAME}_tree_${VERIFY:-eagle}_t${TEMP:-1.0}" --output-dir "$OUT"
 rc=$?
 echo "rc=$rc"

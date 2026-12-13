@@ -221,7 +221,7 @@ class GdnEagleModel(nn.Module):
 
     def forward(self, input_ids, attention_mask, loss_mask, mode="tf_kl", gamma=None,
                 dpace_alpha=0.5, dpal_rho=0.3, dpal_local="kl", loss_temperature=1.0,
-                gto_coef=1.0, path_topk=0, **_):
+                gto_coef=1.0, path_topk=4, **_):
         gamma = int(gamma or self.gamma)
         d = self.draft_model
         with torch.no_grad():
@@ -339,7 +339,7 @@ class GdnEagleModel(nn.Module):
         group_len supervised rows; at each row the current and the reference
         draft expand their top-k trees; reward = logsumexp of the kept paths'
         greedy accept lengths (current) minus the reference's (path_topk 0 =
-        all paths, matching the full-tree eval); the policy
+        all paths); the policy
         log-prob is that of the target-argmax tokens along the best current
         path's accepted part. PPO-clipped, group-normalized advantages."""
         if self.ref_draft is None:

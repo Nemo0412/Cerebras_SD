@@ -1,12 +1,12 @@
 """Tree speculative-decoding eval for the GDN target + GDN EAGLE draft.
 
-Default protocol = greedy-draft EAGLE eval on the full tree
-(eval_small_lm_tree.py --draft-mode argmax --verify-mode eagle --temperature 1.0
---top-k 4,3,2,1,1,1,1 --budget 128, no path_topk):
+Default protocol = upstream 5test's greedy-draft EAGLE eval
+(run_eagle_eval_math_mbpp.sh: --draft-mode argmax --verify-mode eagle
+--temperature 1.0 --top-k 4,3,2,1,1,1,1 --budget 128 --path-topk 4):
   * draft tree: each node's children are the draft's top-k; scores are cumulative
     draft log-probs at T=1; the node budget prunes the last depth by score;
-  * every root-to-leaf path is verified (--path-topk 0); --path-topk N keeps only
-    the union of the N best paths;
+  * only the union of the path_topk best root-to-leaf paths is verified
+    (--path-topk 0 = the full tree);
   * EAGLE verify (one-hot q): siblings in rank order, accept x w.p. p[x], on reject
     p[x] = 0 and renormalize; the correction is drawn from the final p. Lossless
     for any candidate set chosen without the target's randomness, so with or
@@ -382,7 +382,7 @@ def main():
     ap.add_argument("--verify-mode", choices=["eagle", "rsd"], default="eagle")
     ap.add_argument("--top-k", default="4,3,2,1,1,1,1")
     ap.add_argument("--budget", type=int, default=128)
-    ap.add_argument("--path-topk", type=int, default=0, help="0 = verify the full tree")
+    ap.add_argument("--path-topk", type=int, default=4, help="0 = verify the full tree")
     ap.add_argument("--chain-baseline", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=8)

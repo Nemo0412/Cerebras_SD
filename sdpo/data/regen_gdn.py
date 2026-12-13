@@ -2,8 +2,9 @@
 
 For each conversation, the first human turn becomes "<s>User: {q}\\nAssistant:"
 and the target continues it with temperature sampling (T=0.7, top-p 0.9 by
-default) until EOS, the stop string "\\nUser:", or --max-new-tokens. The base
-model has no chat template, so the stop string ends most answers.
+default) until EOS, a stop string ("\\nUser:" or "\\nAssistant:"), or
+--max-new-tokens. The base model has no chat template, so a stop string ends
+most answers.
 
 Output: one JSON line per conversation,
   {"id", "conversations": [{"from": "human", "value": q},
@@ -28,7 +29,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from data_gdn import PROMPT_TEMPLATE  # noqa: E402
 from gdn_lm import GdnLM, resolve_path, state_cat, state_index  # noqa: E402
 
-STOP = "\nUser:"
+# The base model has no chat template; besides a new "User:" turn it often
+# starts another "Assistant:" turn that repeats the answer.
+STOPS = ("\nUser:", "\nAssistant:")
+
+
+def first_stop(text):
+    cuts = [c for c in (text.find(s) for s in STOPS) if c >= 0]
+    return min(cuts) if cuts else -1
 
 
 def load_prompts(path):
@@ -78,7 +86,7 @@ def generate_batch(model, tok, prompts, args, gen):
             gen_ids[b].append(nxt_l[j])
             if nxt_l[j] == tok.eos_token_id:
                 finish[b] = "eos"
-            elif (step + 1) % 16 == 0 and STOP in tok.decode(gen_ids[b][-40:]):
+            elif (step + 1) % 16 == 0 and first_stop(tok.decode(gen_ids[b][-40:])) >= 0:
                 finish[b] = "stop"
             else:
                 keep.append(j)
@@ -96,7 +104,7 @@ def generate_batch(model, tok, prompts, args, gen):
         if finish[b] == "eos":
             ids = ids[:-1]
         text = tok.decode(ids, skip_special_tokens=True)
-        cut = text.find(STOP)
+        cut = first_stop(text)
         if cut >= 0:
             text, finish[b] = text[:cut], "stop"
         res.append((text.strip(), finish[b] or "length"))

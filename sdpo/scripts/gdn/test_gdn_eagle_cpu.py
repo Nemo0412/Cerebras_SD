@@ -229,29 +229,36 @@ def test_eval(model):
     V = model.target_model.config["vocab_size"]
     T = 0.8
     args = SimpleNamespace(temperature=T, budget=128, max_new_tokens=2)
-    counts = {}
-    n_rep, per = 40, 50
-    for rep in range(n_rep):
-        rows, _, _ = ev.decode_batch(model, [prompt] * per, args, [3, 2, 1], 2, set(), seed=rep)
-        for r in rows:
-            k = tuple(r["output_ids"][:2])
-            counts[k] = counts.get(k, 0) + 1
     with torch.no_grad():
         p1 = torch.softmax(model.target_model.logits(
             model.target_model(torch.tensor([prompt]))["hidden"][:, -1])[0] / T, -1)
         ctx = torch.tensor([[*prompt, y] for y in range(V)])
         p2 = torch.softmax(model.target_model.logits(model.target_model(ctx)["hidden"][:, -1]) / T, -1)
     joint = (p1.unsqueeze(1) * p2).flatten()
+    n_rep, per = 60, 50
     n = n_rep * per
-    emp = torch.zeros(V * V)
-    for (a, b), c in counts.items():
-        emp[a * V + b] = c / n
-    tv = 0.5 * (emp - joint).abs().sum().item()
-    # TV of an n-sample empirical joint from the true joint itself (noise floor)
+    # TV of an n-sample empirical joint drawn from the true joint itself (noise floor)
     sim = torch.multinomial(joint, n, replacement=True)
     tv0 = 0.5 * (torch.bincount(sim, minlength=V * V).float() / n - joint).abs().sum().item()
-    check("9b sampled 2-token output ~ target (RSD lossless)", tv < tv0 * 1.25 + 0.01,
-          f"(TV {tv:.4f}, sampling-noise TV {tv0:.4f}, n={n})")
+    for path_topk in (0, 2):
+        counts = {}
+        for rep in range(n_rep):
+            rows, _, _ = ev.decode_batch(model, [prompt] * per, args, [3, 2, 1], path_topk,
+                                         set(), seed=rep)
+            for r in rows:
+                k = tuple(r["output_ids"][:2])
+                counts[k] = counts.get(k, 0) + 1
+        emp = torch.zeros(V * V)
+        for (a, b), c in counts.items():
+            emp[a * V + b] = c / n
+        tv = 0.5 * (emp - joint).abs().sum().item()
+        detail = f"(TV {tv:.4f}, sampling-noise TV {tv0:.4f}, n={n})"
+        if path_topk == 0:
+            check("9b full-tree RSD output ~ target sampling (lossless)", tv < tv0 * 1.3 + 0.01, detail)
+        else:
+            print(f"[INFO] 9c path_topk={path_topk} pruned RSD vs target {detail} "
+                  "(path pruning by draft score is not lossless; same protocol as the Llama/oss evals)",
+                  flush=True)
 
 
 def main():

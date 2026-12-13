@@ -239,7 +239,8 @@ def test_eval(model):
     # TV of an n-sample empirical joint drawn from the true joint itself (noise floor)
     sim = torch.multinomial(joint, n, replacement=True)
     tv0 = 0.5 * (torch.bincount(sim, minlength=V * V).float() / n - joint).abs().sum().item()
-    cases = [("sample", "rsd", 0), ("sample", "rsd", 2), ("argmax", "eagle", 2), ("argmax", "eagle", 0)]
+    cases = [("sample", "rsd", 0), ("sample", "rsd", 2), ("sample", "eagle", 2),
+             ("argmax", "eagle", 2), ("argmax", "eagle", 0)]
     for draft_mode, verify_mode, path_topk in cases:
         args = SimpleNamespace(temperature=T, budget=128, max_new_tokens=2,
                                draft_mode=draft_mode, verify_mode=verify_mode)
@@ -255,9 +256,9 @@ def test_eval(model):
             emp[a * V + b] = c / n
         tv = 0.5 * (emp - joint).abs().sum().item()
         detail = f"(TV {tv:.4f}, sampling-noise TV {tv0:.4f}, n={n})"
-        if (draft_mode, path_topk) == ("sample", 2):
+        if (draft_mode, verify_mode, path_topk) == ("sample", "rsd", 2):
             print(f"[INFO] 9c sample+rsd path_topk=2 vs target {detail} (pruning a sampled tree "
-                  "by draft score is not lossless; the old Llama/gpt-oss protocol)", flush=True)
+                  "by draft score biases RSD's residual, which assumes candidates ~ q; the old Llama/gpt-oss protocol)", flush=True)
         else:
             check(f"9b {draft_mode}+{verify_mode} path_topk={path_topk} output ~ target (lossless)",
                   tv < tv0 * 1.3 + 0.01, detail)

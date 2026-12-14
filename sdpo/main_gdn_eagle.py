@@ -96,6 +96,7 @@ if args.mode == "gto":
 print(f"[GDN-EAGLE] aux_layers={model.aux_layers} draft params="
       f"{sum(q.numel() for q in model.draft_model.parameters()) / 1e6:.1f}M", flush=True)
 trainable = [q for q in model.draft_model.parameters() if q.requires_grad]
+args.deepspeed_config = None  # config is passed (edited) below; DeepSpeed refuses both
 engine, _, _, _ = deepspeed.initialize(args=args, model=model, model_parameters=trainable,
                                        config=ds_config)
 model.target_model.restore_fp32_gates()

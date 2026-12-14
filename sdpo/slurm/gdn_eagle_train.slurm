@@ -43,7 +43,7 @@ fi
 if [ "${NO_EVAL:-0}" != 1 ]; then export EVAL_SBATCH=${EVAL_SBATCH:-$REPO/sdpo/slurm/gdn_eagle_eval.slurm}; fi
 nvidia-smi dmon -s u -d 60 > "$SAVEROOT/logs/dmon_${TAG}_${SLURM_JOB_ID:-x}.txt" 2>&1 &
 DMON=$!
-deepspeed --num_gpus 1 --master_port $((29500 + ${SLURM_JOB_ID:-0} % 1000)) sdpo/main_gdn_eagle.py \
+python -m deepspeed.launcher.runner --num_gpus 1 --master_port $((29500 + ${SLURM_JOB_ID:-0} % 1000)) sdpo/main_gdn_eagle.py \
   --deepspeed_config "$DS" --basepath "$BASE" --draftpath "$DRAFT" \
   --trainpath "$TRAIN" --testpath "$VAL" --savedir "$SAVE" --mode "$MODE" \
   --lr "$LR" --num_epochs "$EPOCHS" --seed "${SEED:-0}" --max_len "${MAX_LEN:-2048}" \

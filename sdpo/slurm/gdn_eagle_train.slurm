@@ -2,6 +2,7 @@
 # Train the GDN EAGLE draft on GDN-1.3B (sdpo/main_gdn_eagle.py). One GPU, effective batch 8.
 # Warm start (random draft, teacher-forced KL, LR 1e-4):
 #   sbatch -J gdn_warm --export=ALL,TAG=gdn13b_warm_tfkl,MODE=tf_kl,DRAFT=scratch,LR=1e-4 sdpo/slurm/gdn_eagle_train.slurm
+#   (add MAKE_SPLIT=1 and --dependency=afterok:<regen> to split the regen shards first)
 # Baseline rows from the warm head (LR 1e-5, 2 epochs, eval queued per epoch):
 #   KL     : MODE=tf_kl
 #   D-PACE : MODE=dpace   (DPACE_ALPHA=0.5)
@@ -34,6 +35,11 @@ VAL=${VAL:-$GDN_DATA/split/val80.jsonl}
 DS=${DS:-sdpo/scripts/gdn/ds_gdn_1gpu.json}
 SAVE=$SAVEROOT/$TAG
 mkdir -p "$SAVE"
+# MAKE_SPLIT=1: build the train/val split from the regen shards first (warm-start job queued afterok regen)
+if [ "${MAKE_SPLIT:-0}" = 1 ] && [ ! -s "$TRAIN" ]; then
+  python sdpo/scripts/gdn/make_split.py || { echo "make_split failed"; exit 1; }
+fi
+[ -s "$TRAIN" ] || { echo "missing $TRAIN"; exit 1; }
 if [ "${NO_EVAL:-0}" != 1 ]; then export EVAL_SBATCH=${EVAL_SBATCH:-$REPO/sdpo/slurm/gdn_eagle_eval.slurm}; fi
 nvidia-smi dmon -s u -d 60 > "$SAVEROOT/logs/dmon_${TAG}_${SLURM_JOB_ID:-x}.txt" 2>&1 &
 DMON=$!

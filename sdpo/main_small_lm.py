@@ -101,7 +101,11 @@ parser.add_argument('--anchor', type=str, default='kl',
 parser.add_argument('--aux_loss', type=str, default='v2',
                     choices=['none', 'v2', 'v4', 'v4_w1', 'v4eal', 'v5', 'v6', 'v7', 'v8',
                              'tv', 'eal', 'eal_w1', 'peal',
-                             'al_tv', 'al_tree', 'al_cover', 'al_greedy', 'al_greedy_wce',
+                             'al_tv', 'al_tree',
+                             'greedy_tree_eal_more_dense',
+                             'sample_tree_eal_more_dense',
+                             'tree_eal_more_dense',
+                             'al_cover', 'al_greedy', 'al_greedy_wce',
                              'al_greedy_wce_start', 'al_greedy_margin',
                              'al_greedy_wkl', 'al_greedy_wkl_start',
                              'al_greedy_tree', 'al_greedy_tree_v4',
@@ -117,7 +121,7 @@ parser.add_argument('--aux_loss', type=str, default='v2',
                              'topk_softce',
                              'acceptance_length_v2', 'acceptance_length_v4'],
                     help='Auxiliary loss: none / v2 / v4 / v5 / v6 / v7 / v8 / tv / eal / '
-                         'peal / al_tv / al_kl / wkl / tree_v4 / tree_altv / tree_ce / '
+                         'peal / al_tv / al_tree / greedy_tree_eal_more_dense / sample_tree_eal_more_dense / al_kl / wkl / tree_v4 / tree_altv / tree_ce / '
                          'tree_altv_wk / tree_ce_hard / tree_ce_soft / altv_p_tree_altv / '
                          'topk_softce. tree_* variants require --top_k_per_depth. '
                          'al_greedy_wce: CE on the target argmax, each position '
@@ -151,9 +155,11 @@ parser.add_argument('--wk_bonus', type=float, default=1.0,
                          'wk_bonus=∞ (in limit) → identical to tree_altv (top-K restricted). '
                          'Only used by tree_altv_wk.')
 parser.add_argument('--altree_topk', type=str, default='4,3,2,1,1,1,1',
-                    help="Branch width per depth for aux_loss='al_tree'. The "
-                         'per-depth factor becomes 1-(1-beta)^k_d. All ones '
-                         'reduces exactly to al_tv.')
+                    help="Branch width per depth for aux_loss='al_tree' and "
+                         "the *_tree_eal_more_dense losses. al_tree uses "
+                         '1-(1-beta)^k_d. sample_ uses the residual group '
+                         'advance; greedy_ uses soft target mass on the '
+                         'draft top-k_d (one-hot EAGLE verify).')
 parser.add_argument('--greedy_tau', type=float, default=1.0,
                     help="Logit-margin temperature. al_greedy_tree uses the "
                          "k-th other logit. al_tree_greedy uses the mean of "

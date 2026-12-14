@@ -68,6 +68,65 @@ def _load_lm(name: str, dtype=torch.float16):
     return AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype)
 
 
+def rsd_group_advance(p, q, K):
+    """Residual sibling advance probabilities for Tree_EAL_More_dense.
+
+    p is detached target mass, q is draft mass, both [..., V]. The first
+    sibling sees (p, q). After a rejection the next sibling sees the
+    renormalized residual (p - q)_+.
+
+        beta^(r) = sum_v min(u^(r)_v, q_v)
+        B^(k)    = 1 - prod_{r=1..k} (1 - beta^(r))
+
+    Returns [..., K] with column r-1 equal to B^(r). Column 0 is
+    sum min(p, q), so width 1 recovers the chain al_tv factor.
+    Residual updates stay on the autograd graph, so draft gradient also
+    flows through the rejected mass that later siblings have to cover.
+    """
+    K = int(K)
+    if K < 1:
+        raise ValueError(f"RSD group width must be >= 1, got {K}")
+    u = p
+    surv = torch.ones_like(p[..., 0])
+    out = []
+    for _ in range(K):
+        beta = torch.minimum(u, q).sum(dim=-1).clamp(0.0, 1.0)
+        surv = surv * (1.0 - beta)
+        out.append(1.0 - surv)
+        u = torch.relu(u - q) / (1.0 - beta).clamp_min(1e-6).unsqueeze(-1)
+    return torch.stack(out, dim=-1)
+
+
+def greedy_group_advance(p, draft_logp, widths, tau):
+    """Greedy-draft, one-hot (EAGLE) sibling advance for greedy_Tree_EAL_More_dense.
+
+    The draft proposes its top-k tokens x_1..x_k. Each proposal is one-hot,
+    so sibling r is accepted with the residual target mass p(x_r) / (1 -
+    sum_{s<r} p(x_s)), and a rejection zeroes p(x_r) and renormalizes. The
+    group advances with probability
+
+        B^(k) = 1 - prod_r (1 - p_res(x_r)) = sum_{v in top_k(q)} p(v).
+
+    Top-k membership is relaxed to sigmoid((log q_v - t_k) / tau), with
+    t_k halfway between the k-th and (k+1)-th draft log-probs. t_k stays
+    on the graph, so a uniform logit shift does not change B. As tau -> 0
+    B^(k) returns to the hard eval quantity. Width 1 is the greedy chain
+    factor p(argmax q).
+
+    p is detached target mass [..., V]; draft_logp is log_softmax of the
+    draft [..., V]. Returns {k: B^(k)} for each k in widths.
+    """
+    kmax = max(widths)
+    top = draft_logp.topk(kmax + 1, dim=-1).values
+    tau = max(float(tau), 1e-6)
+    out = {}
+    for k in sorted(set(widths)):
+        t_k = 0.5 * (top[..., k - 1] + top[..., k])
+        member = torch.sigmoid((draft_logp - t_k.unsqueeze(-1)) / tau)
+        out[k] = (p * member).sum(dim=-1).clamp(max=1.0)
+    return out
+
+
 _GEMMA4_CAUSAL_CACHE_ROOT = "/scratch/tx856/.cache/gemma4_causal"
 
 
@@ -241,7 +300,11 @@ class SmallLMDraftModel(nn.Module):
             f"anchor must be kl|ce|eal|none, got {anchor}"
         assert aux_loss in ('none', 'v2', 'v4', 'v4_w1', 'v4eal', 'v5', 'v6', 'v7', 'v8',
                             'tv', 'eal', 'eal_w1', 'peal',
-                            'al_tv', 'al_tree', 'al_cover', 'al_greedy', 'al_greedy_wce',
+                            'al_tv', 'al_tree',
+                            'greedy_tree_eal_more_dense',
+                            'sample_tree_eal_more_dense',
+                            'tree_eal_more_dense',
+                            'al_cover', 'al_greedy', 'al_greedy_wce',
                             'al_greedy_wce_start', 'al_greedy_margin',
                             'al_greedy_wkl', 'al_greedy_wkl_start',
                             'al_greedy_tree', 'al_greedy_tree_v4',
@@ -850,6 +913,41 @@ class SmallLMDraftModel(nn.Module):
                 w = w * keep
             aux = -(acc_length * w).sum() / w.sum().clamp(min=1e-8)
 
+        elif aux_loss == 'greedy_tree_eal_more_dense':
+            # greedy_Tree_EAL_More_dense: greedy draft + one-hot (EAGLE) verify.
+            # Same teacher-forced window and pow08 weights as al_tv, with the
+            # chain factor replaced by B^(k_j) = soft sum of target mass on
+            # the draft top-k_j. Widths follow --altree_topk. p is the T=1
+            # target, the distribution the T=1 eval verifies against.
+            # Membership sharpness anneals with prob_temperature, the same
+            # schedule al_tv uses. Every supervised position gets a window;
+            # no tree rollout and no target tree forward.
+            topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
+            if len(topk_list) < gamma:
+                topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
+            ks = [max(int(k), 1) for k in topk_list[:gamma]]
+            adv = greedy_group_advance(
+                target_p, draft_logp, ks, prob_temperature)
+            cols = [adv[ks[j]][:, j:j + usable] for j in range(gamma)]
+            cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
+            acc_length = (cum_prod * weights).sum(dim=-1)
+            aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
+
+        elif aux_loss in ('sample_tree_eal_more_dense', 'tree_eal_more_dense'):
+            # sample_Tree_EAL_More_dense: sampled-draft residual verify with
+            # the full softmax q. 'tree_eal_more_dense' is the original name.
+            T = prob_temperature
+            target_p_T = F.softmax(target_lg / T, dim=-1) if T != 1.0 else target_p
+            draft_q = F.softmax(draft_lg / T, dim=-1)
+            topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
+            if len(topk_list) < gamma:
+                topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
+            ks = [max(int(k), 1) for k in topk_list[:gamma]]
+            adv = rsd_group_advance(target_p_T.detach(), draft_q, max(ks))
+            cols = [adv[:, j:j + usable, ks[j] - 1] for j in range(gamma)]
+            cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
+            acc_length = (cum_prod * weights).sum(dim=-1)
+            aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
         elif aux_loss == 'al_cover':
             # One target draw per slot, siblings mutually exclusive: the slot
             # advances when the draw lands in the k tokens the draft samples.

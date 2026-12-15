@@ -203,7 +203,8 @@ class HybridLM:
         if local is not None and self.att_ids:
             P = local[0][self.att_ids[0]].shape[2]
         lens = cache.lens if cache is not None else torch.zeros(B, dtype=torch.long, device=dev)
-        pos = (lens[:, None, None] + P + torch.arange(T, device=dev)[None, None, :]).reshape(R, T)
+        pos = (lens[:, None, None] + P + torch.arange(T, device=dev)[None, None, :]
+               ).expand(B, M, T).reshape(R, T)
         h = self.model.embed_tokens(tokens)                                    # [B, M, T, D]
         cos, sin = self.model.rotary_emb(h, pos)
         if gdn_in is None:

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Zero-shot smoke test of the Qwen3.5-0.8B draft / Qwen3.5-9B target pair (1 GPU, ~1-2 h).
-#  1. sdpo/scripts/qwen35/gpu_check.py: HybridLM vs HF forward and incremental vs full on GPU
+#  1. sdpo/scripts/qwen35/gpu_check.py: HybridLM vs HF forward, incremental vs full, SpecLA tree
+#     verify + commit_tree vs full on GPU
 #     (bf16, fla kernels); draft depth-1 agreement on target greedy text.
 #  2. eval_qwen35_tree.py, 20 prompts x (mt_bench, gsm8k, humaneval), thinking off:
 #     T=1 and greedy, tree (4,3,2,1,1,1,1, budget 128, path_topk 4, EAGLE verify) + chain.

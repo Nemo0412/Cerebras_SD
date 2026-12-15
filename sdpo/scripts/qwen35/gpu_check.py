@@ -80,6 +80,23 @@ def main():
             ref = full[ends]
             r["inc_agree"].append((inc.argmax(-1) == ref.argmax(-1)).float().mean().item())
             r["inc_tv"].append(tv(inc, ref).mean().item())
+            # SpecLA tree verify on the last 9 tokens: chain 0..8 plus a side branch of
+            # 3 random tokens off node 2; real-chain nodes vs the full forward, then
+            # commit_tree to node 5 and continue == full forward.
+            n1 = len(s) - 9
+            c = lm.new_cache(1, len(s) + 8)
+            lm.commit(c, [s[:n1]])
+            side = torch.randint(0, lm.cfg.vocab_size, (3,)).tolist()
+            toks = torch.tensor([s[n1:] + side], device="cuda")
+            par = torch.tensor([list(range(-1, 8)) + [2, 9, 10]], device="cuda")
+            buf = lm.new_tree(1)
+            tl = lm.tree_step(c, buf, toks, par)[0]
+            r["tree_agree"] = r.get("tree_agree", []) + [
+                (tl[:9].argmax(-1) == full[n1:].argmax(-1)).float().mean().item()]
+            r["tree_tv"] = r.get("tree_tv", []) + [tv(tl[:9], full[n1:]).mean().item()]
+            lm.commit_tree(c, buf, torch.tensor([5], device="cuda"))
+            zc = lm.commit(c, [s[n1 + 6:]])
+            r["commit_tree_tv"] = r.get("commit_tree_tv", []) + [tv(zc[0], full[-1]).item()]
         out[name] = {k: sum(v) / len(v) for k, v in r.items()}
         print(f"[gpu_check] {name}: {out[name]}", flush=True)
     # depth-1 quality of the zero-shot draft on target greedy text

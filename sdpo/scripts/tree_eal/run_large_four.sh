@@ -1,7 +1,7 @@
 #!/bin/bash
 # Full new mix (gsm8k / humaneval / mt_bench + MATH-500 + MBPP regen):
 # Pure KL, Chain EAL+KL, sample_Tree_EAL_More_dense+KL,
-# greedy_Tree_EAL_More_dense+KL. Then greedy draft / T=1 EAGLE eval of all
+# greedy_Tree_EAL_More_dense_T1+KL. Then greedy draft / T=1 EAGLE eval of all
 # four on the 5 test benches and on train prompts.
 # Waits for WAIT_PID (the small greedy run) so GPUs are free.
 set -euo pipefail
@@ -32,7 +32,7 @@ RUNS=(
   "pure_kl none 0.0 32301"
   "chain_eal_kl al_tv 10.0 32302"
   "sample_tree_eal_more_dense sample_tree_eal_more_dense 10.0 32303"
-  "greedy_tree_eal_more_dense greedy_tree_eal_more_dense 25.0 32304"
+  "greedy_tree_eal_more_dense greedy_tree_eal_more_dense_t1 25.0 32304"
 )
 
 export HF_HOME=${HF_HOME:-$ROOT/hf}

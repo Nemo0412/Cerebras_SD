@@ -97,24 +97,18 @@ def rsd_group_advance(p, q, K):
     return torch.stack(out, dim=-1)
 
 
-def greedy_group_advance(p, draft_logp, widths, tau):
-    """Greedy-draft, one-hot (EAGLE) sibling advance for greedy_Tree_EAL_More_dense.
+def greedy_group_advance(p, draft_logp, widths, tau, detach_t=False):
+    """Greedy-draft, one-hot (EAGLE) sibling advance (midpoint-sigmoid version).
 
     The draft proposes its top-k tokens x_1..x_k. Each proposal is one-hot,
-    so sibling r is accepted with the residual target mass p(x_r) / (1 -
-    sum_{s<r} p(x_s)), and a rejection zeroes p(x_r) and renormalizes. The
-    group advances with probability
-
+    so the group advances with exact probability
         B^(k) = 1 - prod_r (1 - p_res(x_r)) = sum_{v in top_k(q)} p(v).
 
-    Top-k membership is relaxed to sigmoid((log q_v - t_k) / tau), with
-    t_k halfway between the k-th and (k+1)-th draft log-probs. t_k stays
-    on the graph, so a uniform logit shift does not change B. As tau -> 0
-    B^(k) returns to the hard eval quantity. Width 1 is the greedy chain
-    factor p(argmax q).
-
-    p is detached target mass [..., V]; draft_logp is log_softmax of the
-    draft [..., V]. Returns {k: B^(k)} for each k in widths.
+    Midpoint-sigmoid relaxes membership to sigmoid((log q_v - t_k) / tau) with
+    t_k = 0.5 * (log q_(k) + log q_(k+1)). When detach_t=True, t_k is detached
+    so rank-k and rank-(k+1) do not suffer spurious negative gradients through
+    t_k. Kept for ablation/reproducibility alongside the exact entropic soft
+    top-k relaxation below.
     """
     kmax = max(widths)
     top = draft_logp.topk(kmax + 1, dim=-1).values
@@ -122,9 +116,164 @@ def greedy_group_advance(p, draft_logp, widths, tau):
     out = {}
     for k in sorted(set(widths)):
         t_k = 0.5 * (top[..., k - 1] + top[..., k])
+        if detach_t:
+            t_k = t_k.detach()
         member = torch.sigmoid((draft_logp - t_k.unsqueeze(-1)) / tau)
         out[k] = (p * member).sum(dim=-1).clamp(max=1.0)
     return out
+
+
+def greedy_group_advance_entropic(p, draft_lg, widths, tau, cand_m=64,
+                                  n_iter=10):
+    """Exact entropic soft-top-k relaxation of greedy-draft EAGLE advance:
+
+        B^(k) = sum_{v} p(v) * m_v^(k),   m_v^(k) = sigmoid((z_v - t_k*) / tau)
+
+    where t_k*(z) is the unique threshold enforcing sum_v m_v^(k) = k over the
+    candidate set top-M(max(p, q)) (covering both top-M/2 of target and draft,
+    avoiding tail-sum pollution on 150k vocabs). Solved via safeguarded Newton
+    starting at the midpoint 0.5*(z_(k) + z_(k+1)). By the Implicit Function
+    Theorem, dt_k*/dz_v = m_v(1-m_v) / sum_u m_u(1-m_u), which gives:
+      - exact shift invariance on draft logits z (sum_v dB/dz_v = 0),
+      - dB^(k)/dz_v = (m_v(1-m_v)/tau) * (p_v - p_bar_boundary), so only tokens
+        with p_v > p_bar are pushed up and tokens with p_v < p_bar pushed down
+        (no rank-k crushing, no rank-1 flattening),
+      - exact hard EAGLE B^(k) = sum_{v in top-k(z)} p(v) as tau -> 0.
+    """
+    tau = max(float(tau), 1e-4)
+    V = draft_lg.shape[-1]
+    M = min(int(cand_m), V)
+    with torch.no_grad():
+        draft_q = F.softmax(draft_lg.float(), dim=-1)
+        cand_idx = torch.maximum(p.float(), draft_q).topk(M, dim=-1).indices
+    zc = draft_lg.gather(-1, cand_idx).float()
+    pc = p.gather(-1, cand_idx).float()
+
+    with torch.no_grad():
+        kmax = min(max(widths), M - 1) if M > 1 else 1
+        top = zc.topk(kmax + 1, dim=-1).values
+        lo_init = zc.min(dim=-1, keepdim=True).values - 12.0 * tau
+        hi_init = zc.max(dim=-1, keepdim=True).values + 12.0 * tau
+
+    out = {}
+    for k in sorted(set(widths)):
+        kf = float(min(int(k), M - 1)) if M > 1 else 1.0
+        with torch.no_grad():
+            ki = min(int(k), kmax)
+            t = 0.5 * (top[..., ki - 1:ki] + top[..., ki:ki + 1])
+            lo = lo_init.clone()
+            hi = hi_init.clone()
+            for _ in range(n_iter):
+                m0 = torch.sigmoid((zc - t) / tau)
+                f = m0.sum(dim=-1, keepdim=True) - kf
+                lo = torch.where(f > 0, t, lo)
+                hi = torch.where(f <= 0, t, hi)
+                df = -(m0 * (1.0 - m0)).sum(dim=-1, keepdim=True) / tau
+                t_new = t - f / df.clamp(max=-1e-9)
+                t = torch.where((t_new > lo) & (t_new < hi),
+                                t_new, 0.5 * (lo + hi))
+            m_star = torch.sigmoid((zc - t) / tau)
+            w = (m_star * (1.0 - m_star)).clamp_min(0.0)
+            dt_dz = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        t_ift = t + (dt_dz * (zc - zc.detach())).sum(dim=-1, keepdim=True)
+        mc = torch.sigmoid((zc - t_ift) / tau)
+        out[k] = (pc * mc).sum(dim=-1).clamp(max=1.0)
+    return out
+
+
+def greedy_tree_dpace_loss(target_p, draft_logp, widths, step_weights,
+                           win_mask, alpha=0.1, exclude_self=False,
+                           inner='kl'):
+    """Tree-DPACE loss for greedy-draft T=1 EAGLE verification.
+
+    At depth j (sibling width k_j), the exact EAGLE group advance probability
+    is B_t^(k_j) = sum_{v in top-k_j(q_t)} p_t(v). Its detached survival
+    weights over every sliding gamma-window starting at s follow D-PACE:
+
+        B_tilde_{s, i} = (1 - alpha) * B_{s+i}^(k_i) + alpha
+        S_{s, d}       = step_weights[d] * prod_{i <= d} B_tilde_{s, i}
+        w_{s, j}       = sum_{d >= j} S_{s, d}       (or / B_tilde_{s, j} if exclude_self)
+
+    The weights multiply a smooth, non-vanishing per-depth loss (full KL or
+    target-top-k_j KL), normalized by sum(w). Unlike the sigmoid-threshold
+    surrogate, missed high-p tokens never get zero gradient, rank-2..k tokens
+    are never pushed down when already right, and q stays calibrated for
+    --path-topk pruning.
+    """
+    gamma = len(widths)
+    kmax = max(widths)
+    usable = win_mask.shape[1]
+
+    with torch.no_grad():
+        topi = draft_logp.topk(kmax, dim=-1).indices
+        ptop = target_p.gather(-1, topi)
+        B_by_k = {k: ptop[..., :k].sum(dim=-1) for k in set(widths)}
+        B_win = torch.stack(
+            [B_by_k[widths[j]][:, j:j + usable] for j in range(gamma)], dim=-1)
+        sw = (1.0 - float(alpha)) * B_win + float(alpha)
+        pre = torch.cumprod(sw, dim=-1) * step_weights
+        w = pre.flip(-1).cumsum(-1).flip(-1)
+        if exclude_self:
+            w = w / sw.clamp_min(1e-4)
+        w = w * win_mask.float().unsqueeze(-1)
+
+    if inner == 'kl':
+        kl_pos = -(target_p * draft_logp).sum(dim=-1)
+        W = torch.zeros_like(kl_pos)
+        for j in range(gamma):
+            W[:, j:j + usable] = W[:, j:j + usable] + w[:, :, j]
+        return (kl_pos * W).sum() / (W.sum() + 1e-8)
+
+    pv, pi = target_p.topk(kmax, dim=-1)
+    lqp = draft_logp.gather(-1, pi)
+    topk_by_k = {
+        k: -(pv[..., :k] * lqp[..., :k]).sum(dim=-1) for k in set(widths)
+    }
+    topk_stack = torch.stack(
+        [topk_by_k[widths[j]][:, j:j + usable] for j in range(gamma)], dim=-1)
+    if inner == 'topk_kl':
+        return (topk_stack * w).sum() / (w.sum() + 1e-8)
+    if inner == 'hybrid':
+        kl_pos = -(target_p * draft_logp).sum(dim=-1)
+        kl_stack = torch.stack(
+            [kl_pos[:, j:j + usable] for j in range(gamma)], dim=-1)
+        return ((0.5 * kl_stack + 0.5 * topk_stack) * w).sum() / (w.sum() + 1e-8)
+    raise ValueError(f"Unknown greedy_tree_dpace_loss inner={inner!r}")
+
+
+@torch.no_grad()
+def kept_path_depth_counts(draft_lg, target_argmax, widths, path_topk, usable):
+    """Greedy-target (T=0) tree: how many kept paths accept at least d tokens.
+
+    The draft tree has widths k_1..k_gamma; a path is a tuple of per-depth
+    draft ranks. As eval --path-topk, only the path_topk paths with the
+    highest product of draft probabilities are verified. Paths are scored
+    with the draft's sorted log-probs at the sequence contexts (an off-target
+    branch is assumed to continue like the sequence does). Path P accepts
+    depth j iff its rank at j equals the rank of the target mode g*_j there,
+    so L_t(P) is its matched prefix length.
+
+    Returns n [B, usable, gamma] float, n[..., d-1] = #{kept P : L_t(P) >= d}.
+    """
+    gamma = len(widths)
+    k_max = max(widths)
+    z_u = draft_lg.gather(-1, target_argmax.unsqueeze(-1))
+    rank_u = (draft_lg > z_u).sum(-1)                                # [B, L]
+    lps = draft_lg.log_softmax(-1).topk(k_max, dim=-1).values        # [B, L, K]
+    ranks = torch.cartesian_prod(
+        *[torch.arange(k, device=draft_lg.device) for k in widths])
+    if ranks.dim() == 1:
+        ranks = ranks.unsqueeze(-1)                                  # [P, gamma]
+    lp_w = torch.stack([lps[:, j:j + usable] for j in range(gamma)], dim=2)
+    score = torch.stack(
+        [lp_w[:, :, j, ranks[:, j]] for j in range(gamma)], dim=-1).sum(-1)
+    keep = score.topk(min(int(path_topk), ranks.size(0)), dim=-1).indices
+    r_w = torch.stack([rank_u[:, j:j + usable] for j in range(gamma)], dim=-1)
+    match = ranks.view(1, 1, -1, gamma) == r_w.unsqueeze(2)          # [B,U,P,g]
+    depth = match.long().cumprod(-1).sum(-1)                         # [B, U, P]
+    kept = depth.gather(-1, keep)                                    # [B, U, Kp]
+    d = torch.arange(1, gamma + 1, device=draft_lg.device)
+    return (kept.unsqueeze(-1) >= d).float().sum(2)                  # [B,U,g]
 
 
 _GEMMA4_CAUSAL_CACHE_ROOT = "/scratch/tx856/.cache/gemma4_causal"
@@ -301,6 +450,11 @@ class SmallLMDraftModel(nn.Module):
         assert aux_loss in ('none', 'v2', 'v4', 'v4_w1', 'v4eal', 'v5', 'v6', 'v7', 'v8',
                             'tv', 'eal', 'eal_w1', 'peal',
                             'al_tv', 'al_tree',
+                            'greedy_tree_eal_more_dense_t1',
+                            'greedy_tree_eal_more_dense_t1_sigmoid',
+                            'greedy_tree_eal_more_dense_t1_sigmoid_det',
+                            'greedy_tree_dpace',
+                            'greedy_tree_eal_more_dense_t0',
                             'greedy_tree_eal_more_dense',
                             'sample_tree_eal_more_dense',
                             'tree_eal_more_dense',
@@ -913,24 +1067,87 @@ class SmallLMDraftModel(nn.Module):
                 w = w * keep
             aux = -(acc_length * w).sum() / w.sum().clamp(min=1e-8)
 
-        elif aux_loss == 'greedy_tree_eal_more_dense':
-            # greedy_Tree_EAL_More_dense: greedy draft + one-hot (EAGLE) verify.
-            # Same teacher-forced window and pow08 weights as al_tv, with the
-            # chain factor replaced by B^(k_j) = soft sum of target mass on
-            # the draft top-k_j. Widths follow --altree_topk. p is the T=1
-            # target, the distribution the T=1 eval verifies against.
-            # Membership sharpness anneals with prob_temperature, the same
-            # schedule al_tv uses. Every supervised position gets a window;
-            # no tree rollout and no target tree forward.
+        elif aux_loss in ('greedy_tree_eal_more_dense_t1', 'greedy_tree_eal_more_dense'):
+            # greedy_Tree_EAL_More_dense_T1: direct differentiation of our
+            # derived greedy-draft T=1 EAGLE Tree EAL:
+            #   L = -sum_{d=0}^{gamma-1} w_d * prod_{j=0..d} B_{s+j}^(k_j)
+            # where B^(k) = sum_{v in top-k(z)} p(v) is relaxed via exact
+            # entropic soft-top-k (sum_v m_v = k with IFT gradient on raw
+            # logits). Widths follow --altree_topk (4,3,2,1,1,1,1 for tree,
+            # 1,1,1,1,1,1,1 for greedy chain EAL).
+            topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
+            if len(topk_list) < gamma:
+                topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
+            ks = [max(int(k), 1) for k in topk_list[:gamma]]
+            adv = greedy_group_advance_entropic(
+                target_p, draft_lg, ks, prob_temperature,
+                cand_m=int(getattr(self, 't1_cand_m', 64)),
+            )
+            cols = [adv[ks[j]][:, j:j + usable] for j in range(gamma)]
+            cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
+            acc_length = (cum_prod * weights).sum(dim=-1)
+            aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
+
+        elif aux_loss in ('greedy_tree_eal_more_dense_t1_sigmoid',
+                          'greedy_tree_eal_more_dense_t1_sigmoid_det'):
+            # Midpoint-sigmoid Tree EAL surrogate (detached t_k fixes the
+            # rank-k crushing bug; non-detached kept for reproducibility).
             topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
             if len(topk_list) < gamma:
                 topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
             ks = [max(int(k), 1) for k in topk_list[:gamma]]
             adv = greedy_group_advance(
-                target_p, draft_logp, ks, prob_temperature)
+                target_p, draft_logp, ks, prob_temperature,
+                detach_t=(aux_loss == 'greedy_tree_eal_more_dense_t1_sigmoid_det'),
+            )
             cols = [adv[ks[j]][:, j:j + usable] for j in range(gamma)]
             cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
             acc_length = (cum_prod * weights).sum(dim=-1)
+            aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
+
+        elif aux_loss == 'greedy_tree_dpace':
+            # Optional D-PACE weighted-KL baseline with tree survival weights.
+            topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
+            if len(topk_list) < gamma:
+                topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
+            ks = [max(int(k), 1) for k in topk_list[:gamma]]
+            aux = greedy_tree_dpace_loss(
+                target_p, draft_logp, ks, weights, win_mask,
+                alpha=float(getattr(self, 't1_dpace_alpha', 0.1)),
+                exclude_self=bool(getattr(self, 't1_exclude_self', False)),
+                inner=str(getattr(self, 't1_inner', 'kl')),
+            )
+
+        elif aux_loss == 'greedy_tree_eal_more_dense_t0':
+            # greedy_Tree_EAL_More_dense_T0: greedy draft, greedy (T=0) target.
+            # Acceptance is deterministic and siblings do not interact, so
+            # each of the K kept paths gets its own truncated EAL and the
+            # tree is their average (TreeEAL-Avg):
+            #   -1/K sum_k sum_{d<=L_t(P_k)} prod_{j<=d} q_j(g*_j)
+            # Along a matched prefix the path context is the sequence
+            # context, so q_j(g*_j) is the draft probability of the target
+            # mode at s+j-1 and paths with L_t(P_k) >= d share that product:
+            #   = -sum_d (n_d / K) prod_{j<=d} q(g*_{s+j-1})
+            # n_d (kept paths accepting >= d tokens) follows eval
+            # --path-topk and carries no gradient. q is the T=1 draft
+            # probability (softmax(z / prob_T) with t0_q_anneal). At T=1 its
+            # draft gradient is ~0.28x al_tv's, so coef 35 matches Chain 10.
+            topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
+            if len(topk_list) < gamma:
+                topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
+            ks = [max(int(k), 1) for k in topk_list[:gamma]]
+            n_paths = int(getattr(self, 'tree_path_topk', 4))
+            n_d = kept_path_depth_counts(
+                draft_lg.detach(), target_argmax, ks, n_paths, usable)
+            k_eff = min(n_paths, math.prod(ks))
+            if getattr(self, 't0_q_anneal', False):
+                logq = F.log_softmax(draft_lg / prob_temperature, dim=-1)
+            else:
+                logq = draft_logp
+            q_u = logq.gather(-1, target_argmax.unsqueeze(-1)).squeeze(-1).exp()
+            cols = [q_u[:, j:j + usable] for j in range(gamma)]
+            cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
+            acc_length = (cum_prod * (n_d / k_eff) * weights).sum(dim=-1)
             aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
 
         elif aux_loss in ('sample_tree_eal_more_dense', 'tree_eal_more_dense'):

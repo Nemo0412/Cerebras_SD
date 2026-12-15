@@ -70,7 +70,7 @@ PY
     --basepath "$BASE" --draftpath "$DRAFT" \
     --trainpath "$MIX" --testpath "$VAL" \
     --deepspeed_config "$SAVE/ds_train.json" --savedir "$SAVE" \
-    --anchor kl --aux_loss greedy_tree_eal_more_dense --sigmoid_coef "$SIGMOID" \
+    --anchor kl --aux_loss greedy_tree_eal_more_dense_t1 --sigmoid_coef "$SIGMOID" \
     --anchor_weight none --aux_weight pow08 \
     --altree_topk 4,3,2,1,1,1,1 \
     --T_max 0.1 --T_min 0.1 --prob_T_max 1.0 --prob_T_min 0.1 \

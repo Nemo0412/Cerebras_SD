@@ -102,6 +102,11 @@ parser.add_argument('--aux_loss', type=str, default='v2',
                     choices=['none', 'v2', 'v4', 'v4_w1', 'v4eal', 'v5', 'v6', 'v7', 'v8',
                              'tv', 'eal', 'eal_w1', 'peal',
                              'al_tv', 'al_tree',
+                             'greedy_tree_eal_more_dense_t1',
+                             'greedy_tree_eal_more_dense_t1_sigmoid',
+                             'greedy_tree_eal_more_dense_t1_sigmoid_det',
+                             'greedy_tree_dpace',
+                             'greedy_tree_eal_more_dense_t0',
                              'greedy_tree_eal_more_dense',
                              'sample_tree_eal_more_dense',
                              'tree_eal_more_dense',
@@ -121,7 +126,7 @@ parser.add_argument('--aux_loss', type=str, default='v2',
                              'topk_softce',
                              'acceptance_length_v2', 'acceptance_length_v4'],
                     help='Auxiliary loss: none / v2 / v4 / v5 / v6 / v7 / v8 / tv / eal / '
-                         'peal / al_tv / al_tree / greedy_tree_eal_more_dense / sample_tree_eal_more_dense / al_kl / wkl / tree_v4 / tree_altv / tree_ce / '
+                         'peal / al_tv / al_tree / greedy_tree_eal_more_dense_t1 / sample_tree_eal_more_dense / al_kl / wkl / tree_v4 / tree_altv / tree_ce / '
                          'tree_altv_wk / tree_ce_hard / tree_ce_soft / altv_p_tree_altv / '
                          'topk_softce. tree_* variants require --top_k_per_depth. '
                          'al_greedy_wce: CE on the target argmax, each position '
@@ -160,6 +165,24 @@ parser.add_argument('--altree_topk', type=str, default='4,3,2,1,1,1,1',
                          '1-(1-beta)^k_d. sample_ uses the residual group '
                          'advance; greedy_ uses soft target mass on the '
                          'draft top-k_d (one-hot EAGLE verify).')
+parser.add_argument('--tree_path_topk', type=int, default=4,
+                    help='Paths kept by greedy_tree_eal_more_dense_t0, ranked by '
+                         'the product of draft probabilities as eval --path-topk.')
+parser.add_argument('--t0_q_anneal', action='store_true',
+                    help='greedy_tree_eal_more_dense_t0: use softmax(z/prob_T) '
+                         'for q(g*) instead of the T=1 draft probability.')
+parser.add_argument('--t1_cand_m', type=int, default=64,
+                    help='Candidate set size M=top-M(max(p,q)) for entropic '
+                         'soft-top-k in greedy_tree_eal_more_dense_t1.')
+parser.add_argument('--t1_dpace_alpha', type=float, default=0.1,
+                    help='Smoothing alpha in greedy_tree_dpace '
+                         'survival factors (1-alpha)*B^(k) + alpha.')
+parser.add_argument('--t1_exclude_self', action='store_true',
+                    help='Divide w_{s,j} by B_tilde_{s,j} so weights follow '
+                         'dE[L]/dB_j (up-weighting bottleneck tokens).')
+parser.add_argument('--t1_inner', type=str, default='kl',
+                    choices=['kl', 'topk_kl', 'hybrid'],
+                    help='Per-depth inner loss for greedy_tree_eal_more_dense_t1.')
 parser.add_argument('--greedy_tau', type=float, default=1.0,
                     help="Logit-margin temperature. al_greedy_tree uses the "
                          "k-th other logit. al_tree_greedy uses the mean of "
@@ -476,6 +499,12 @@ model.wk_bonus = args.wk_bonus                 # used by aux_loss='tree_altv_wk'
 model.tree_altv_mix = args.tree_altv_mix       # used by aux_loss='altv_p_tree_altv'
 model.altree_topk = [int(x) for x in args.altree_topk.split(',') if x.strip()]
 model.greedy_tau = args.greedy_tau
+model.tree_path_topk = args.tree_path_topk
+model.t0_q_anneal = args.t0_q_anneal
+model.t1_cand_m = args.t1_cand_m
+model.t1_dpace_alpha = args.t1_dpace_alpha
+model.t1_exclude_self = args.t1_exclude_self
+model.t1_inner = args.t1_inner
 model.altree_pos_per_seq = args.altree_pos_per_seq
 model.altv_topk = args.altv_topk               # used by aux_loss='al_tv_*_topk'
 model.altv_topp = args.altv_topp               # used by aux_loss='al_tv_target_topp'

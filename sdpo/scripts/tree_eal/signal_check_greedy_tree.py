@@ -44,12 +44,19 @@ ds = build_dataset(tok, args.data, args.max_len, max_samples=args.n, gamma=7)
 
 model = SmallLMDraftModel(args.base, args.draft, gamma=7, dtype=torch.bfloat16).cuda()
 model.altree_topk = [int(x) for x in args.topk.split(',')]
+model.tree_path_topk = 4
+VARIANTS = [
+    ('al_tv', 'al_tv', False),
+    ('greedy_t1', 'greedy_tree_eal_more_dense_t1', False),
+    ('greedy_t0', 'greedy_tree_eal_more_dense_t0', False),
+    ('greedy_t0_qanneal', 'greedy_tree_eal_more_dense_t0', True),
+]
 params = [p for p in model.draft_model.parameters() if p.requires_grad]
 
 
 def flat_grad(t):
     g = torch.autograd.grad(t, params, retain_graph=True, allow_unused=True)
-    return torch.cat([(x if x is not None else torch.zeros_like(p)).float().flatten()
+    return torch.cat([(x if x is not None else torch.zeros_like(p)).float().flatten().cpu()
                       for x, p in zip(g, params)])
 
 
@@ -59,9 +66,10 @@ for T in (1.0, 0.5, 0.1):
     for i in range(len(ds)):
         row = ds[i]
         b = {k: torch.tensor([row[k]]).cuda() for k in ('input_ids', 'attention_mask', 'loss_mask')}
-        for name in ('al_tv', 'greedy_tree_eal_more_dense', 'sample_tree_eal_more_dense'):
+        for name, aux_name, q_anneal in VARIANTS:
+            model.t0_q_anneal = q_anneal
             total, aux, info = model(**b, sigmoid_coef=0.0, prob_temperature=T,
-                                     anchor='kl', aux_loss=name)
+                                     anchor='kl', aux_loss=aux_name)
             g_kl = flat_grad(total)
             g_aux = flat_grad(aux)
             cos = F.cosine_similarity(g_kl, g_aux, dim=0).item()

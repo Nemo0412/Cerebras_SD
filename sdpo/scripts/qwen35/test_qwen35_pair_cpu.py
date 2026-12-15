@@ -29,6 +29,7 @@ import eval_qwen35_tree as ev  # noqa: E402
 from qwen35_pair import HybridLM  # noqa: E402
 
 torch.manual_seed(0)
+torch.set_num_threads(1)   # login nodes cap CPUs by cgroup; more threads thrash (~100x slower)
 random.seed(0)
 FAILS = []
 
@@ -139,19 +140,26 @@ def test_paths_and_nodes(tgt, drf):
 
 def test_decode(tgt, drf):
     V = tgt.cfg.vocab_size
-    pair = SimpleNamespace(target=tgt, draft=drf)
     prompts = [torch.randint(0, V, (n,)).tolist() for n in (5, 9, 6)]
-    args = SimpleNamespace(temperature=0.0, budget=128, max_new_tokens=14)
-    rows, _, _ = ev.decode_batch(pair, prompts, args, [2, 2, 1, 1], 2, set(), seed=0)
-    ok, acc = True, 0
-    for p, r in zip(prompts, rows):
+    refs = []
+    for p in prompts:
         seq = list(p)
-        for _ in range(len(r["output_ids"])):
+        for _ in range(24):
             seq.append(int(tgt.full_logits(torch.tensor([seq]))[0, -1].argmax()))
-        ok &= r["output_ids"] == seq[len(p):] and len(r["output_ids"]) >= 14
-        acc += r["acc"]
-    check("5 greedy tree decode == target greedy (3 prompts, ragged)", ok,
-          f"(accepted {acc} draft tokens)")
+        refs.append(seq[len(p):])
+    args = SimpleNamespace(temperature=0.0, budget=128, max_new_tokens=14)
+    # 5a random draft (rejections, ragged commits); 5b draft == target (long accepts)
+    for name, d in (("5a random draft", drf), ("5b draft == target", tgt)):
+        pair = SimpleNamespace(target=tgt, draft=d)
+        rows, _, _ = ev.decode_batch(pair, prompts, args, [2, 2, 1, 1], 2, set(), seed=0)
+        ok, acc, rounds = True, 0, 0
+        for ref, r in zip(refs, rows):
+            out = r["output_ids"]
+            ok &= len(out) >= 14 and out == ref[:len(out)]
+            acc += r["acc"]
+            rounds += r["rounds"]
+        check(f"{name}: greedy tree decode == target greedy (3 ragged prompts)", ok,
+              f"(accepted {acc} draft tokens in {rounds} rounds)")
 
 
 def test_lossless(tgt, drf):
@@ -163,7 +171,7 @@ def test_lossless(tgt, drf):
     p2 = torch.stack([torch.softmax(tgt.full_logits(torch.tensor([prompt + [y]]))[0, -1] / T, -1)
                       for y in range(V)])
     joint = (p1.unsqueeze(1) * p2).flatten()
-    n_rep, per = 40, 50
+    n_rep, per = 20, 200
     n = n_rep * per
     sim = torch.multinomial(joint, n, replacement=True)
     tv0 = 0.5 * (torch.bincount(sim, minlength=V * V).float() / n - joint).abs().sum().item()

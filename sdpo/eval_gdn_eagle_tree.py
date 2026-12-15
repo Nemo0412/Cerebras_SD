@@ -84,9 +84,13 @@ class Tree:
 
 
 @torch.inference_mode()
-def build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, budget, gen, draft_mode="argmax"):
+def build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, budget, gen, draft_mode="argmax",
+               real_hid=None):
     """Top-k (draft_mode argmax, or T == 0) or sampled draft tree for B prompts.
-    ctx_state/ctx_hid: draft context of each prompt (B rows)."""
+    ctx_state/ctx_hid: draft context of each prompt (B rows).
+    real_hid [B, H]: if given, depth 2 takes fc(target feature of the last committed
+    token) instead of the draft's own hidden (that feature exists: commit ran the
+    target over the correction), so depth 2 sees exactly its teacher-forced input."""
     d = model.draft_model
     B, V = drf_root.shape
     gamma = len(top_k)
@@ -109,7 +113,8 @@ def build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, budget, gen, draft
     parent_rows = torch.arange(B, device=tok.device).repeat_interleave(k0)
     for dd in range(1, gamma):
         n_in = toks[-1].size(1)
-        st2, h, pred = model.draft_step_nodes(d, ctx_state, ctx_hid, parent_rows,
+        hid_in = real_hid if (dd == 1 and real_hid is not None) else ctx_hid
+        st2, h, pred = model.draft_step_nodes(d, ctx_state, hid_in, parent_rows,
                                               toks[-1].reshape(-1))
         pred = pred.view(B, n_in, V)
         q = torch.softmax(pred / Tq, dim=-1)
@@ -270,8 +275,11 @@ def decode_batch(model, prompts, args, top_k, path_topk, eos_ids, seed):
         ctx_state = state_cat([r["carry"]["dst"] for r in act])
         ctx_hid = torch.cat([r["carry"]["dh"] for r in act], 0)
         drf_root = torch.stack([r["carry"]["droot"] for r in act], 0)
+        real_hid = None
+        if getattr(args, "depth2_real", False):
+            real_hid = torch.cat([model.draft_model.feature(r["carry"]["f"])[:, 0] for r in act], 0)
         tr = build_tree(model, ctx_state, ctx_hid, drf_root, T, top_k, args.budget, gen,
-                        getattr(args, "draft_mode", "argmax"))
+                        getattr(args, "draft_mode", "argmax"), real_hid)
         tok_cpu, sc_cpu = tr.tok.tolist(), tr.score.tolist()
         _sync(dev)
         t1 = time.time()
@@ -366,7 +374,8 @@ def run_bench(model, tok, prompts, args, top_k, path_topk, eos_ids, label):
             "draft_time": t_d, "target_time": t_t, "gamma": len(top_k), "top_k": top_k,
             "budget": args.budget, "path_topk": path_topk, "temperature": args.temperature,
             "draft_mode": args.draft_mode, "verify_mode": args.verify_mode,
-            "batch_size": args.batch_size, **al_stats(all_al), "accept_lengths": all_al}
+            "batch_size": args.batch_size, "depth2_real": bool(getattr(args, "depth2_real", False)),
+            **al_stats(all_al), "accept_lengths": all_al}
 
 
 def main():
@@ -384,6 +393,8 @@ def main():
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--path-topk", type=int, default=4, help="0 = verify the full tree")
     ap.add_argument("--chain-baseline", action="store_true")
+    ap.add_argument("--depth2-real", action="store_true",
+                    help="depth 2 uses fc(real target feature) instead of the draft's own hidden")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--dtype", default="bfloat16")
@@ -441,7 +452,8 @@ def main():
                        "protocol": f"{args.draft_mode} tree"
                                    + (f" + path_topk {args.path_topk} union" if args.path_topk > 0 else " (full)")
                                    + f" + {args.verify_mode} verify "
-                                   "(eval_gdn_eagle_tree.py)",
+                                   + ("+ depth-2 real feature " if args.depth2_real else "")
+                                   + "(eval_gdn_eagle_tree.py)",
                        "results": results}, f, indent=2)
     print("=" * 60)
     for bench, m in results.items():

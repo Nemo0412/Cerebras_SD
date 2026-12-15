@@ -225,6 +225,33 @@ def test_eval(model):
             seq.append(int(z.argmax()))
     check("9a greedy tree decode == target greedy", rows[0]["output_ids"] == seq[len(prompt):],
           f"(rounds {rows[0]['rounds']}, accepted {rows[0]['acc']})")
+    args_r = SimpleNamespace(temperature=0.0, budget=128, max_new_tokens=12, depth2_real=True)
+    rows_r, _, _ = ev.decode_batch(model, [prompt], args_r, [2, 2, 1], 2, set(), seed=0)
+    with torch.no_grad():
+        seq_r = list(prompt)
+        for _ in range(len(rows_r[0]["output_ids"])):
+            z = model.target_model.logits(model.target_model(torch.tensor([seq_r]))["hidden"][:, -1])
+            seq_r.append(int(z.argmax()))
+    check("9a' greedy decode with depth2_real == target greedy",
+          rows_r[0]["output_ids"] == seq_r[len(prompt):] and len(seq_r) - len(prompt) >= 12,
+          f"(rounds {rows_r[0]['rounds']}, accepted {rows_r[0]['acc']})")
+
+    # 10: depth2_real -> depth-2 draft dists == teacher-forced draft on prompt + [y]
+    d = model.draft_model
+    with torch.no_grad():
+        ids = torch.tensor([prompt])
+        c = model.prefill(ids)
+        real = d.feature(c["f"])[:, 0]
+        tr = ev.build_tree(model, c["dst"], c["dh"], c["droot"].unsqueeze(0), 1.0, [2, 2, 1], 128,
+                           torch.Generator(), "argmax", real)
+        worst = 0.0
+        for j, y in enumerate(tr.tok[0, :2].tolist()):
+            ext = torch.tensor([prompt + [y]])
+            _, aux, _ = model.target_features(ext)
+            dz = model.aligned(d, model.draft_tf(ext, aux))
+            ref = torch.softmax(dz[0, len(prompt)], -1)
+            worst = max(worst, (tr.child_q[1][0, j] - ref).abs().max().item())
+    check("10 depth2_real depth-2 dists == teacher-forced slot", worst < 1e-5, f"(max err {worst:.2e})")
 
     V = model.target_model.config["vocab_size"]
     T = 0.8
@@ -240,10 +267,12 @@ def test_eval(model):
     sim = torch.multinomial(joint, n, replacement=True)
     tv0 = 0.5 * (torch.bincount(sim, minlength=V * V).float() / n - joint).abs().sum().item()
     cases = [("sample", "rsd", 0), ("sample", "rsd", 2), ("sample", "eagle", 2),
-             ("argmax", "eagle", 2), ("argmax", "eagle", 0)]
+             ("argmax", "eagle", 2), ("argmax", "eagle", 0), ("argmax", "eagle", -2)]
     for draft_mode, verify_mode, path_topk in cases:
+        real = path_topk < 0          # -2 = path_topk 2 with depth2_real
+        path_topk = abs(path_topk)
         args = SimpleNamespace(temperature=T, budget=128, max_new_tokens=2,
-                               draft_mode=draft_mode, verify_mode=verify_mode)
+                               draft_mode=draft_mode, verify_mode=verify_mode, depth2_real=real)
         counts = {}
         for rep in range(n_rep):
             rows, _, _ = ev.decode_batch(model, [prompt] * per, args, [3, 2, 1], path_topk,
@@ -260,7 +289,8 @@ def test_eval(model):
             print(f"[INFO] 9c sample+rsd path_topk=2 vs target {detail} (pruning a sampled tree "
                   "by draft score biases RSD's residual, which assumes candidates ~ q; the old Llama/gpt-oss protocol)", flush=True)
         else:
-            check(f"9b {draft_mode}+{verify_mode} path_topk={path_topk} output ~ target (lossless)",
+            check(f"9b {draft_mode}+{verify_mode} path_topk={path_topk}"
+                  f"{' depth2_real' if real else ''} output ~ target (lossless)",
                   tv < tv0 * 1.3 + 0.01, detail)
 
 

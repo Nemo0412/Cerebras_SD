@@ -5,8 +5,8 @@ Qwen3.5 text models, naive delta rule, no fla). Run from the repo root:
 Checks
   1  HybridLM.full_logits == HF Qwen3_5ForCausalLM forward (no cache)
   2  batched prefill + commits of random, per-row different lengths == full forward
-  3  path_logits from the committed state == full forward on prefix + path
-  4  draft node_step tree logits == full forward on prefix + the node's ancestors
+  3  SpecLA tree-masked tree_step == full forward on prefix + ancestors (target and draft)
+  4  commit_tree (factor gather) == committing the path's tokens
   5  eval decode: greedy == target greedy (batch of different prompts)
   6  T=0.8 2-token output distribution ~ target (lossless), path_topk 2 and full tree
 """
@@ -95,47 +95,68 @@ def test_incremental(lm):
     return seqs
 
 
-def test_paths_and_nodes(tgt, drf):
-    V = tgt.cfg.vocab_size
+def _ancestors(parent, i):
+    out = []
+    while i >= 0:
+        out.append(i)
+        i = parent[i]
+    return out[::-1]
+
+
+def test_tree(lm):
+    """3: tree-masked tree_step (one-shot tree + incremental depth steps + padding)
+    == full forward on prefix + ancestors; 4: commit_tree == committing the tokens."""
+    V = lm.cfg.vocab_size
     prompts = [torch.randint(0, V, (n,)).tolist() for n in (7, 12)]
-    tc, dc = tgt.new_cache(2, 40), drf.new_cache(2, 40)
-    tgt.commit(tc, prompts)
-    droot = drf.commit(dc, prompts)
-    # 3: two paths per row of different lengths (padding)
-    paths = [[[1, 2, 3, 4], [5, 6]], [[7, 8, 9], [10, 11, 12, 13]]]
-    ptok = torch.zeros(2, 2, 4, dtype=torch.long)
-    valid = torch.zeros(2, 2, dtype=torch.long)
-    for b in range(2):
-        for m, p in enumerate(paths[b]):
-            ptok[b, m, :len(p)] = torch.tensor(p)
-            valid[b, m] = len(p)
-    pl = tgt.path_logits(tc, ptok, valid)
+    cache = lm.new_cache(2, 40)
+    lm.commit(cache, prompts)
+    # per-row trees (same node count, different shapes); node 4 of row 0 is padding
+    parent = [[-1, 0, 0, 1, -1, 2, 3, 5], [-1, 0, 1, 1, 2, 0, 5, 3]]
+    valid = [[1, 1, 1, 1, 0, 1, 1, 1], [1] * 8]
+    toks = torch.randint(0, V, (2, 8))
+    buf = lm.new_tree(2)
+    # first 5 nodes in one call (in-call parents), the rest in two more calls
+    logits = []
+    for lo, hi in ((0, 5), (5, 6), (6, 8)):
+        logits.append(lm.tree_step(cache, buf, toks[:, lo:hi],
+                                   torch.tensor([pr[lo:hi] for pr in parent]),
+                                   torch.tensor([v[lo:hi] for v in valid]).bool()))
+    logits = torch.cat(logits, 1)
     worst = 0.0
     for b in range(2):
-        for m, p in enumerate(paths[b]):
-            ref = tgt.full_logits(torch.tensor([prompts[b] + p]))[0, len(prompts[b]):]
-            worst = max(worst, err(pl[b, m, :len(p)], ref))
-    check("3 target path_logits == full forward on prefix + path", worst < 1e-4,
-          f"(max err {worst:.2e})")
-    # 4: a top-k tree via build_tree; every node's child dist vs a fresh forward
-    top_k = [3, 2, 2, 1]
-    tr = ev.build_tree(drf, dc, droot, 1.0, top_k, 128, torch.Generator(), "argmax")
-    worst = 0.0
-    for b in range(2):
-        par = tr.parents[b]
-        for n in range(len(par)):
-            dep = tr.depths[n]
-            if dep + 1 >= len(tr.child_q):
+        for i in range(8):
+            if not valid[b][i]:
                 continue
-            anc, j = [], n
-            while j >= 0:
-                anc.append(int(tr.tok[b, j]))
-                j = par[j]
-            ref = torch.softmax(drf.full_logits(torch.tensor([prompts[b] + anc[::-1]]))[0, -1], -1)
-            got = tr.child_q[dep + 1][b, n - tr.depth_starts[dep]]
-            worst = max(worst, err(got, ref))
-    check("4 draft tree node dists == full forward on prefix + ancestors", worst < 1e-5,
-          f"(max err {worst:.2e}, {len(tr.parents[0])} nodes/row)")
+            seq = prompts[b] + [int(toks[b, j]) for j in _ancestors(parent[b], i)]
+            worst = max(worst, err(logits[b, i], lm.full_logits(torch.tensor([seq]))[0, -1]))
+    check("3 tree-masked tree_step == full forward on prefix + ancestors", worst < 1e-4,
+          f"(max err {worst:.2e}; one-shot + incremental + padding node)")
+    # 4: commit to node 6 (row 0: path 0-1-3-6) and node 5 (row 1: path 0-5), then step on
+    last = torch.tensor([6, 5])
+    lm.commit_tree(cache, buf, last)
+    nxt = torch.randint(0, V, (2,)).tolist()
+    z = lm.commit(cache, [[nxt[0]], [nxt[1]]])
+    worst = 0.0
+    for b in range(2):
+        seq = prompts[b] + [int(toks[b, j]) for j in _ancestors(parent[b], int(last[b]))] + [nxt[b]]
+        worst = max(worst, err(z[b], lm.full_logits(torch.tensor([seq]))[0, -1]))
+    # and a second round: a tree on top of the factor-committed state, commit nothing for row 1
+    buf2 = lm.new_tree(2)
+    t2 = torch.randint(0, V, (2, 3))
+    l2 = lm.tree_step(cache, buf2, t2, torch.tensor([[-1, 0, 0], [-1, 0, 1]]))
+    lm.commit_tree(cache, buf2, torch.tensor([2, -1]))
+    z2 = lm.commit(cache, [[1], [2]])
+    for b in range(2):
+        base = prompts[b] + [int(toks[b, j]) for j in _ancestors(parent[b], int(last[b]))] + [nxt[b]]
+        pr2 = [-1, 0, 0] if b == 0 else [-1, 0, 1]
+        for i in range(3):
+            seq = base + [int(t2[b, j]) for j in _ancestors(pr2, i)]
+            worst = max(worst, err(l2[b, i], lm.full_logits(torch.tensor([seq]))[0, -1]))
+        tail = [int(t2[0, 0]), int(t2[0, 2])] if b == 0 else []
+        seq = base + tail + [[1], [2]][b]
+        worst = max(worst, err(z2[b], lm.full_logits(torch.tensor([seq]))[0, -1]))
+    check("4 commit_tree (factor gather) == committing the path tokens", worst < 1e-4,
+          f"(max err {worst:.2e}; two rounds, ragged, empty commit)")
 
 
 def test_decode(tgt, drf):
@@ -199,7 +220,8 @@ def main():
     tgt, drf = HybridLM(hf_t), HybridLM(hf_d)
     test_forward(hf_t, tgt)
     test_incremental(tgt)
-    test_paths_and_nodes(tgt, drf)
+    test_tree(tgt)
+    test_tree(drf)
     test_decode(tgt, drf)
     small_t = HybridLM(make(vocab=9, seed=2))
     small_d = HybridLM(make(vocab=9, hidden=48, seed=3, std=0.3))

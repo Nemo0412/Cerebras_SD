@@ -6,12 +6,17 @@ argmax top-k tree (default 4,3,2,1,1,1,1), budget 128, union of the path_topk
 best root-to-leaf paths, EAGLE verify at --temperature (0 = greedy: accept iff
 token == target argmax). alpha = accepted draft tokens per round.
 
-State (qwen35_pair.HybridLM): each model keeps a committed HybridCache per batch
-of prompts (GDN conv/recurrent states + attention KV). Draft tree depths gather
-their parent's GDN state and ancestor KV; the target verifies every kept path as
-one padded row from the committed state (no tree mask is needed: a node's
-logits come from any path through it). Committed state only advances over the
-accepted tokens + correction.
+State (qwen35_pair.HybridLM), following SpecLA: each model keeps a committed
+HybridCache per batch of prompts plus a "pending" chain of tokens it has not run
+yet (delayed update). Per round:
+  draft:  tree_step over its pending chain (-> root distribution), then one
+          tree_step per depth; every node sees the committed state + its
+          ancestors only (tree-masked GDN, tree-masked attention);
+  target: one tree_step over [pending correction token] + the kept draft nodes
+          (union of the path_topk best paths), i.e. tree-masked verification;
+  commit: each model gathers the factors of its accepted root-to-node path
+          (commit_tree, no recomputation). The correction (and, for the draft,
+          an accepted node it never ran) becomes the next pending chain.
 
 Prompts: the tokenizer's chat template for the first user turn, thinking off
 (--thinking to keep it), unless --no-chat-template.
@@ -31,37 +36,57 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eval_gdn_eagle_tree import (Tree, _sync, al_stats, first_turn, kept_union,  # noqa: E402
-                                 load_questions, union_paths, verify_walk)
+                                 load_questions, verify_walk)
 from qwen35_pair import HybridLM, cache_cap, load_qwen35  # noqa: E402
 
 
 @torch.inference_mode()
-def build_tree(draft, dcache, drf_root, T, top_k, budget, gen, draft_mode="argmax"):
-    """Draft tree for B prompts (layout of eval_gdn_eagle_tree.build_tree)."""
-    B, V = drf_root.shape
+def build_tree(draft, dcache, pend, T, top_k, budget, gen, draft_mode="argmax"):
+    """Draft tree for B prompts (node layout of eval_gdn_eagle_tree.build_tree).
+    pend[b]: tokens row b's draft has not run yet (>= 1). Returns (tree, draft
+    TreeBuf, Pw, last_pending [B], fed): buffer slot of tree node n is Pw + n for
+    n < fed (nodes the draft ran); last_pending[b] is the slot of b's last pending token."""
+    dev = draft.device
+    B = len(pend)
+    Pw = max(len(p) for p in pend)
+    ptok = torch.zeros(B, Pw, dtype=torch.long, device=dev)
+    ppar = torch.full((B, Pw), -1, dtype=torch.long, device=dev)
+    pval = torch.zeros(B, Pw, dtype=torch.bool, device=dev)
+    for b, p in enumerate(pend):
+        ptok[b, :len(p)] = torch.tensor(p, device=dev)
+        ppar[b, 1:len(p)] = torch.arange(len(p) - 1, device=dev)
+        pval[b, :len(p)] = True
+    dbuf = draft.new_tree(B)
+    lg = draft.tree_step(dcache, dbuf, ptok, ppar, pval)
+    last_p = torch.tensor([len(p) - 1 for p in pend], device=dev)
+    drf_root = lg[torch.arange(B, device=dev), last_p].float()
+    V = drf_root.shape[-1]
     gamma = len(top_k)
     greedy = draft_mode == "argmax" or T <= 0
     Tq = 1.0 if greedy else T
     tr = Tree()
-    q0 = torch.softmax(drf_root.float() / Tq, dim=-1)
+    q0 = torch.softmax(drf_root / Tq, dim=-1)
     k0 = min(top_k[0], budget)
     if greedy:
         tok = drf_root.topk(k0, dim=-1).indices
     else:
         tok = torch.multinomial(q0, k0, replacement=False, generator=gen)
-    sc = F.log_softmax(drf_root.float() / Tq, dim=-1).gather(-1, tok)
+    sc = F.log_softmax(drf_root / Tq, dim=-1).gather(-1, tok)
     toks, scores, ranks = [tok], [sc], [list(range(k0))]
     parents, depths = [-1] * k0, [0] * k0
     tr.child_q.append(q0)
     tr.depth_starts = [0]
     placed = k0
     last_sel = None
-    node_st = None
-    parent_rows = torch.arange(B, device=tok.device).repeat_interleave(k0)
+    fed = 0
     for dd in range(1, gamma):
         n_in = toks[-1].size(1)
-        pred, node_st = draft.node_step(dcache, node_st, parent_rows, toks[-1].reshape(-1), B)
-        pred = pred.float().view(B, n_in, V)
+        ids = range(tr.depth_starts[-1], tr.depth_starts[-1] + n_in)
+        par = torch.tensor([[-1 if parents[j] < 0 else Pw + parents[j] for j in ids]] * B,
+                           device=dev)
+        par = torch.where(par < 0, last_p[:, None], par)
+        pred = draft.tree_step(dcache, dbuf, toks[-1], par).float()      # [B, n_in, V]
+        fed = tr.depth_starts[-1] + n_in
         q = torch.softmax(pred / Tq, dim=-1)
         tr.child_q.append(q)
         k = top_k[dd]
@@ -96,7 +121,6 @@ def build_tree(draft, dcache, drf_root, T, top_k, budget, gen, draft_mode="argma
             ranks.append([[j % k for j in last_sel[b]] for b in range(B)])
         depths += [dd] * flat.size(1)
         placed += flat.size(1)
-        parent_rows = torch.arange(B * n_in, device=tok.device).repeat_interleave(k)
     tr.tok = torch.cat(toks, dim=1)
     tr.score = torch.cat(scores, dim=1)
     tr.parents = parents if isinstance(parents[0], list) else [parents] * B
@@ -108,7 +132,7 @@ def build_tree(draft, dcache, drf_root, T, top_k, budget, gen, draft_mode="argma
             r += rk[b] if (rk and isinstance(rk[0], list)) else rk
         flat_ranks.append(r)
     tr.rank = flat_ranks
-    return tr
+    return tr, dbuf, Pw, last_p, fed
 
 
 @torch.inference_mode()
@@ -119,11 +143,15 @@ def decode_batch(pair, prompts, args, top_k, path_topk, eos_ids, seed):
     gen.manual_seed(seed)
     rng = random.Random(seed)
     T = float(args.temperature)
+    if min(len(p) for p in prompts) < 2:
+        raise ValueError("prompts need >= 2 tokens")
     cap = cache_cap([len(p) for p in prompts], args.max_new_tokens, len(top_k))
     tc = tgt.new_cache(len(prompts), cap)
     dc = drf.new_cache(len(prompts), cap)
-    z = tgt.commit(tc, prompts)
-    droot = drf.commit(dc, prompts)
+    tgt.commit(tc, [p[:-1] for p in prompts])
+    drf.commit(dc, [p[:-1] for p in prompts])
+    troot = [p[-1] for p in prompts]          # target pending (always one token)
+    dpend = [[p[-1]] for p in prompts]        # draft pending chain
     rows = [{"ids": list(p), "plen": len(p), "new": 0, "rounds": 0, "acc": 0, "al": [],
              "done": False} for p in prompts]
     act = list(range(len(prompts)))
@@ -131,32 +159,34 @@ def decode_batch(pair, prompts, args, top_k, path_topk, eos_ids, seed):
     while act:
         B = len(act)
         t0 = time.time()
-        tr = build_tree(drf, dc, droot, T, top_k, args.budget, gen,
-                        getattr(args, "draft_mode", "argmax"))
+        tr, dbuf, Pw, last_p, fed = build_tree(drf, dc, dpend, T, top_k, args.budget, gen,
+                                               getattr(args, "draft_mode", "argmax"))
         tok_cpu, sc_cpu = tr.tok.tolist(), tr.score.tolist()
         _sync(dev)
         t1 = time.time()
 
         unions = [kept_union(tr.parents[b], sc_cpu[b], path_topk) for b in range(B)]
-        paths = [union_paths(unions[b], tr.parents[b]) for b in range(B)]
-        M = max(len(p) for p in paths)
-        Tm = max(len(x) for p in paths for x in p)
-        ptok = torch.zeros(B, M, Tm, dtype=torch.long, device=dev)
-        valid = torch.zeros(B, M, dtype=torch.long, device=dev)
-        node_at = []
+        Nt = 1 + max(len(u) for u in unions)
+        ttok = torch.zeros(B, Nt, dtype=torch.long, device=dev)
+        tpar = torch.full((B, Nt), -1, dtype=torch.long, device=dev)
+        tval = torch.zeros(B, Nt, dtype=torch.bool, device=dev)
+        slot = []
         for b in range(B):
-            where = {}
-            for m, path in enumerate(paths[b]):
-                for depth, n in enumerate(path):
-                    where.setdefault(n, (m, depth))
-                ptok[b, m, :len(path)] = torch.tensor([tok_cpu[b][n] for n in path], device=dev)
-                valid[b, m] = len(path)
-            node_at.append(where)
-        pl = tgt.path_logits(tc, ptok, valid)                                  # [B, M, Tm, V]
+            sl = {n: 1 + j for j, n in enumerate(unions[b])}
+            slot.append(sl)
+            ttok[b, 0] = troot[b]
+            tval[b, :1 + len(unions[b])] = True
+            for n, j in sl.items():
+                ttok[b, j] = tok_cpu[b][n]
+                pn = tr.parents[b][n]
+                tpar[b, j] = 0 if pn < 0 else sl[pn]
+        tbuf = tgt.new_tree(B)
+        tl = tgt.tree_step(tc, tbuf, ttok, tpar, tval)                  # [B, Nt, V]
         _sync(dev)
         t2 = time.time()
 
-        keep, news = [], []
+        keep, t_last, d_last = [], [], []
+        new_troot, new_dpend = [], []
         for b, ri in enumerate(act):
             r = rows[ri]
             par_b = tr.parents[b]
@@ -170,8 +200,8 @@ def decode_batch(pair, prompts, args, top_k, path_topk, eos_ids, seed):
                     return tr.child_q[0][b].float()
                 return tr.child_q[dep + 1][b, n - tr.depth_starts[dep]].float()
 
-            p_nodes = {n: pl[b, m, dep] for n, (m, dep) in node_at[b].items()}
-            path, corr = verify_walk(z[b], p_nodes, lambda n: kids.get(n, []), q_of,
+            p_nodes = {n: tl[b, j] for n, j in slot[b].items()}
+            path, corr = verify_walk(tl[b, 0], p_nodes, lambda n: kids.get(n, []), q_of,
                                      tok_cpu[b], tr.rank[b], T, rng, gen,
                                      getattr(args, "verify_mode", "eagle"))
             new = [tok_cpu[b][n] for n in path] + [corr]
@@ -180,17 +210,22 @@ def decode_batch(pair, prompts, args, top_k, path_topk, eos_ids, seed):
             r["rounds"] += 1
             r["acc"] += len(path)
             r["al"].append(len(path))
+            t_last.append(slot[b][path[-1]] if path else 0)
+            ran = [n for n in path if n < fed]
+            d_last.append(Pw + ran[-1] if ran else int(last_p[b]))
             if r["new"] >= args.max_new_tokens or any(t in eos_ids for t in new):
                 r["done"] = True
             else:
                 keep.append(b)
-                news.append(new)
+                new_troot.append(corr)
+                new_dpend.append([tok_cpu[b][n] for n in path[len(ran):]] + [corr])
         if keep:
+            tgt.commit_tree(tc, tbuf, torch.tensor(t_last, device=dev))
+            drf.commit_tree(dc, dbuf, torch.tensor(d_last, device=dev))
             if len(keep) < B:
                 idx = torch.tensor(keep, device=dev)
                 tc, dc = tc.select(idx), dc.select(idx)
-            z = tgt.commit(tc, news)
-            droot = drf.commit(dc, news)
+        troot, dpend = new_troot, new_dpend
         act = [act[b] for b in keep]
         _sync(dev)
         t3 = time.time()

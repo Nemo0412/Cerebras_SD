@@ -38,7 +38,8 @@ def load_qwen35(path, dtype=torch.bfloat16, device="cpu"):
     tcfg = getattr(cfg, "text_config", None) or cfg
     if getattr(cfg, "tie_word_embeddings", None) is not None:
         tcfg.tie_word_embeddings = cfg.tie_word_embeddings
-    m = Qwen3_5ForCausalLM.from_pretrained(path, config=tcfg, dtype=dtype)
+    m = Qwen3_5ForCausalLM.from_pretrained(path, config=tcfg, dtype=dtype,
+                                           device_map=None if str(device) == "cpu" else device)
     return m.to(device).eval()
 
 

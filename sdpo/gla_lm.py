@@ -426,7 +426,12 @@ def resolve_path(path):
 
 
 def read_config(path):
-    with open(os.path.join(resolve_path(path), "config.json")) as f:
+    if os.path.isdir(path):
+        cfg_path = os.path.join(path, "config.json")
+    else:   # repo id: fetch config.json only (never the whole repo)
+        from huggingface_hub import hf_hub_download
+        cfg_path = hf_hub_download(path, "config.json")
+    with open(cfg_path) as f:
         return json.load(f)
 
 

@@ -112,6 +112,7 @@ def train_cmd(name, cfg, gpus, port):
     ntrain = sum(1 for _ in open(TRAIN))
     ds_config(f'{save}/ds_train.json', len(gpus), ntrain, LR)
     inc = ','.join(map(str, gpus))
+    # 2-GPU ZeRO-2 is required for 8B teacher + 0.6B draft at max_len=2048.
     return (
         f'rm -rf {save}/state_* ; '
         f'LR={LR} {DS} --master_port {port} --include localhost:{inc} '
@@ -128,6 +129,18 @@ def train_cmd(name, cfg, gpus, port):
         f'{cfg["extra"]} '
         f'> {LOGDIR}/{name}_train.log 2>&1'
     )
+
+
+def job_env():
+    env = dict(os.environ)
+    env.update({
+        'HF_HOME': f'{ROOT}/hf',
+        'WANDB_MODE': 'offline',
+        'WANDB_DIR': f'{LOGDIR}/wandb',
+        'TOKENIZERS_PARALLELISM': 'false',
+        'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True',
+    })
+    return env
 
 
 def eval_cmd(tag, state_dir, out_dir, gpu):
@@ -150,7 +163,7 @@ def build_jobs():
     for i, (name, cfg) in enumerate(METHODS):
         state = f'{CKPT}/{name}/state_{EPOCHS - 1}'
         jobs.append(dict(
-            name=f'train_{name}', ngpu=1, deps=[],
+            name=f'train_{name}', ngpu=2, deps=[],
             done=f'{state}/pytorch_model.bin',
             make=lambda g, n=name, c=cfg, p=34400 + i: train_cmd(n, c, g, p),
         ))
@@ -176,6 +189,25 @@ def free_gpus(taken):
     return free
 
 
+def _accept_length(bench_blob):
+    """Eval JSON nests metrics under results[bench]['tree']['mean_alpha']."""
+    if not isinstance(bench_blob, dict):
+        return None
+    if 'mean_alpha' in bench_blob:
+        return float(bench_blob['mean_alpha'])
+    if 'mean_accept_length' in bench_blob:
+        return float(bench_blob['mean_accept_length'])
+    tree = bench_blob.get('tree')
+    if isinstance(tree, dict):
+        if 'mean_alpha' in tree:
+            return float(tree['mean_alpha'])
+        if 'mean_accept_length' in tree:
+            return float(tree['mean_accept_length'])
+        if 'accepted_length' in tree:
+            return float(tree['accepted_length'])
+    return None
+
+
 def summarize(out_dir):
     lines = ['\n=== Derived Tree EAL (Entropic Soft-Top-k IFT) 10K Held-out Summary ===']
     for name, _ in METHODS:
@@ -184,7 +216,14 @@ def summarize(out_dir):
             continue
         d = json.load(open(p))
         r = d.get('results', d)
-        vals = [r[b]['mean_accept_length'] for b in ('gsm8k_ho', 'humaneval_ho', 'sharegpt_ho') if b in r]
+        vals = []
+        for b in ('gsm8k_ho', 'humaneval_ho', 'sharegpt_ho'):
+            if b not in r:
+                break
+            v = _accept_length(r[b])
+            if v is None:
+                break
+            vals.append(v)
         if len(vals) == 3:
             lines.append(
                 f'{name:20s} avg={sum(vals)/3:.3f}  '
@@ -220,7 +259,10 @@ def main():
                 if rc == 0:
                     done_set.add(name)
                     print(f'[{ts}] DONE {name} (gpus={gpus})', flush=True)
-                    summarize(f'{CKPT}/eval')
+                    try:
+                        summarize(f'{CKPT}/eval')
+                    except Exception as e:
+                        print(f'[{ts}] WARN summarize failed: {e}', flush=True)
                 else:
                     failed.add(name)
                     print(f'[{ts}] FAIL {name} rc={rc} (gpus={gpus})', flush=True)
@@ -240,10 +282,17 @@ def main():
             if len(avail) >= j['ngpu']:
                 use = avail[:j['ngpu']]
                 avail = avail[j['ngpu']:]
+                # Re-check memory immediately before launch to avoid races.
+                still_free = free_gpus(taken)
+                if not all(g in still_free for g in use):
+                    print(f'[{time.strftime("%H:%M:%S")}] SKIP {j["name"]}: '
+                          f'gpus={use} no longer free', flush=True)
+                    continue
                 cmd = j['make'](use)
                 ts = time.strftime('%H:%M:%S')
                 print(f'[{ts}] START {j["name"]} on gpus={use}', flush=True)
-                p = subprocess.Popen(cmd, shell=True, cwd=REPO, executable='/bin/bash')
+                p = subprocess.Popen(
+                    cmd, shell=True, cwd=REPO, executable='/bin/bash', env=job_env())
                 running[j['name']] = (p, use)
 
         remaining = [

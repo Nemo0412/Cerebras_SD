@@ -51,9 +51,9 @@ FILLER = {"continue", "please continue", "continue please", "go on", "keep going
 def load_prompts(path, min_chars=10):
     """(id, first human turn) pairs, deduplicated by text (first id kept); drops
     turns shorter than min_chars and continuation filler such as "continue"."""
-    with open(path) as f:
-        text = f.read().strip()
-    data = json.loads(text) if text.startswith("[") else [json.loads(l) for l in text.splitlines() if l.strip()]
+    with open(path) as f:   # jsonl: split on "\n" only; str.splitlines also cuts at
+        text = f.read().strip()  # U+2028, U+0085, \x1c.. inside JSON strings
+    data = json.loads(text) if text.startswith("[") else [json.loads(l) for l in text.split("\n") if l.strip()]
     out, seen = [], set()
     for i, conv in enumerate(data):
         turns = conv.get("conversations") or []

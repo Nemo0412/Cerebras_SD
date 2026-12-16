@@ -33,10 +33,10 @@
     "reduce_bucket_size": 200000000.0,
     "contiguous_gradients": true
   },
-  "train_micro_batch_size_per_gpu": 4,
-  "gradient_accumulation_steps": 2,
+  "train_micro_batch_size_per_gpu": 1,
+  "gradient_accumulation_steps": 8,
   "gradient_clipping": 1.0,
   "steps_per_print": 50,
   "wall_clock_breakdown": false,
-  "_comment": "GLA pair (gla-2.7B target + gla-340M draft), 1 GPU, main_small_lm.py: micro 4 x accum 2 = effective batch 8 (GDN rows); LR comes from --lr"
+  "_comment": "GLA pair (gla-2.7B target + gla-340M draft), 1 GPU, main_gdn_eagle.py: micro 1 x accum 8 = effective batch 8, as the Qwen3-0.6B+8B runs (ds_zero2_a100_1gpu.json); LR and schedule come from --lr / --warmup_rule qwen"
 }

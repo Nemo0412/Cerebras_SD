@@ -396,6 +396,18 @@ class GLALM(nn.Module):
 
     # ---------------- loading ----------------
 
+    def save_pretrained(self, path):
+        """config.json + model.safetensors (fla parameter names; a tied lm_head
+        is left out and re-tied by from_pretrained)."""
+        from safetensors.torch import save_file
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "config.json"), "w") as f:
+            json.dump(self.config, f, indent=2)
+        sd = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
+        if self.config.get("tie_word_embeddings", False):
+            sd.pop("lm_head.weight", None)
+        save_file(sd, os.path.join(path, "model.safetensors"))
+
     @classmethod
     def from_pretrained(cls, path, dtype=torch.bfloat16, device="cpu"):
         """An fla-hub GLA checkpoint, or a draft saved by main_small_lm.py

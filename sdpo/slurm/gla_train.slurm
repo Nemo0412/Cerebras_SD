@@ -1,10 +1,15 @@
 #!/bin/bash
-# Baseline draft training for the GLA pair with sdpo/main_small_lm.py (standalone draft LM, frozen target):
-# draft fla-hub/gla-340M-15B, target fla-hub/gla-2.7B-100B, data = target regen (gla_regen.slurm).
-# Default = Pure KL baseline (--anchor kl --aux_loss none --sigmoid_coef 0), LR 1e-6, 3 epochs, max_len 2048.
-# Other losses: LOSS_ARGS="--anchor none --aux_loss al_tv" etc. An eval (gla_eval.slurm) is queued per epoch.
-#   sbatch -J gla_kl --export=ALL,TAG=gla340m_kl_s0 sdpo/slurm/gla_train.slurm
-#   smoke: sbatch -J gla_kl_smoke -p l40s_public -t 00:40:00 --export=ALL,TAG=smoke_kl,MAX_TRAIN_SAMPLES=64,EPOCHS=1,NO_EVAL=1 sdpo/slurm/gla_train.slurm
+# Chain-baseline training for the GLA pair with sdpo/main_gdn_eagle.py (GLA target -> gla_pair_model.GlaPairModel):
+# standalone draft LM fla-hub/gla-340M-15B, frozen target fla-hub/gla-2.7B-100B, data = target regen (gla_regen.slurm).
+# Same trainer, modes and per-epoch eval hook as the GDN-1.3B baseline rows (gdn_eagle_train.slurm):
+#   KL     : MODE=tf_kl
+#   D-PACE : MODE=dpace   (DPACE_ALPHA=0.5)
+#   D-PAL  : MODE=dpal    (DPAL_RHO=0.3, DPAL_LOCAL=kl)
+#   GTO    : MODE=gto     (GTO_COEF=1.0; reference = DRAFT)
+# Training hyperparameters of the Qwen3-0.6B+8B runs: from the pretrained draft, LR 1e-6, 3 epochs, max_len 2048,
+# seed 0, effective batch 8 (micro 1 x accum 8), warmup min(200, max(50, steps/20)). gla_eval.slurm is queued per epoch.
+#   sbatch -J gla_kl --export=ALL,TAG=gla340m_kl_s0,MODE=tf_kl sdpo/slurm/gla_train.slurm
+#   smoke: sbatch -J gla_smoke -p l40s_public -t 00:40:00 --export=ALL,TAG=smoke_gto,MODE=gto,MAX_TRAIN_SAMPLES=64,EPOCHS=1,NO_EVAL=1 sdpo/slurm/gla_train.slurm
 #SBATCH --account=torch_pr_111_tandon_advanced
 #SBATCH --partition=a100_tandon,l40s_public
 #SBATCH --nodes=1
@@ -22,26 +27,26 @@ REPO=${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}
 cd "$REPO"
 source sdpo/slurm/gla_common.sh
 TAG=${TAG:?set TAG}
+MODE=${MODE:?set MODE (tf_kl|dpace|dpal|gto)}
 DRAFT=${DRAFT:-$DRAFT0}
 LR=${LR:-1e-6}
 EPOCHS=${EPOCHS:-3}
 TRAIN=${TRAIN:-$GLA_DATA/split/train.jsonl}
 VAL=${VAL:-$GLA_DATA/split/val80.jsonl}
 DS=${DS:-sdpo/scripts/gla/ds_gla_1gpu.json}
-LOSS_ARGS=${LOSS_ARGS:---anchor kl --aux_loss none --sigmoid_coef 0.0}
-export SAVE=$SAVEROOT/$TAG TAG
+SAVE=$SAVEROOT/$TAG
 mkdir -p "$SAVE"
 [ -s "$TRAIN" ] || { echo "missing $TRAIN"; exit 1; }
 if [ "${NO_EVAL:-0}" != 1 ]; then export EVAL_SBATCH=${EVAL_SBATCH:-$REPO/sdpo/slurm/gla_eval.slurm}; fi
-export WANDB_MODE=${WANDB_MODE:-offline} WANDB_DIR=$SAVEROOT/logs
 nvidia-smi dmon -s u -d 60 > "$SAVEROOT/logs/dmon_${TAG}_${SLURM_JOB_ID:-x}.txt" 2>&1 &
 DMON=$!
-python -m deepspeed.launcher.runner --num_gpus 1 --master_port $((29500 + ${SLURM_JOB_ID:-0} % 1000)) sdpo/main_small_lm.py \
+python -m deepspeed.launcher.runner --num_gpus 1 --master_port $((29500 + ${SLURM_JOB_ID:-0} % 1000)) sdpo/main_gdn_eagle.py \
   --deepspeed_config "$DS" --basepath "$BASE" --draftpath "$DRAFT" \
-  --trainpath "$TRAIN" --testpath "$VAL" --savedir "$SAVE" \
-  --lr "$LR" --num_epochs "$EPOCHS" --seed "${SEED:-0}" --max_len "${MAX_LEN:-2048}" --gamma 7 \
-  --T_max 0.1 --T_min 0.1 ${MAX_TRAIN_SAMPLES:+--max_train_samples $MAX_TRAIN_SAMPLES} \
-  --save_every_steps "${SAVE_EVERY:-1000}" $LOSS_ARGS ${EXTRA_ARGS:-}
+  --trainpath "$TRAIN" --testpath "$VAL" --savedir "$SAVE" --mode "$MODE" \
+  --lr "$LR" --warmup_rule qwen --num_epochs "$EPOCHS" --seed "${SEED:-0}" --max_len "${MAX_LEN:-2048}" \
+  ${MAX_TRAIN_SAMPLES:+--max_train_samples $MAX_TRAIN_SAMPLES} \
+  --dpace_alpha "${DPACE_ALPHA:-0.5}" --dpal_rho "${DPAL_RHO:-0.3}" --dpal_local "${DPAL_LOCAL:-kl}" \
+  --gto_coef "${GTO_COEF:-1.0}" --save_every_steps "${SAVE_EVERY:-1000}" ${EXTRA_ARGS:-}
 rc=$?
 kill $DMON 2>/dev/null
 echo "rc=$rc"

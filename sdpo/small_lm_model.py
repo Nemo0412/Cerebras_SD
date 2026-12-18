@@ -276,6 +276,84 @@ def kept_path_depth_counts(draft_lg, target_argmax, widths, path_topk, usable):
     return (kept.unsqueeze(-1) >= d).float().sum(2)                  # [B,U,g]
 
 
+def soft_path_tree_eal_stats(draft_lg, target_argmax, widths, usable,
+                             path_temp=0.5, match_temp=0.5, step_weights=None,
+                             path_keep=0, risk_eta=0.0):
+    """Soft path-weighted Tree EAL mean/variance (T=0), with path-private accepts.
+
+    Combines:
+      (2) soft path weights: w_P = softmax(score_P / path_temp) over all
+          cartesian rank-paths (grad flows through which paths the draft
+          prefers — score_P = Σ_j log q(v_{P,j}));
+      (3) path-private soft acceptance: path P at depth j proposes the
+          rank-r_j top-k token v_{P,j}; β_{P,j} = 1 if v=g*, else
+          sigmoid((z(g*)-z(v))/match_temp). Soft EAL of P is
+          e_P = Σ_d w_d Π_{j≤d} β_{P,j}.
+
+    path_keep > 0 restricts w to the path_keep highest-scoring paths (the set
+    eval --path-topk verifies; selection detached, softmax renormalized).
+    risk_eta > 0 also returns the entropic risk
+    R = -(1/η) log Σ_P w_P exp(-η e_P) ≈ E - (η/2) Var, whose per-path
+    weights w_P exp(-η e_P) stay positive (mean-variance can turn negative).
+
+    Returns (E, Var, R) each [B, usable]: E = Σ_P w_P e_P,
+    Var = Σ_P w_P (e_P - E)^2, R = E when risk_eta == 0. Unlike the
+    shared-q / detached-n_d variance, both w and β carry gradient, so Var
+    is a real structural signal.
+    """
+    gamma = len(widths)
+    k_max = max(int(k) for k in widths)
+    device = draft_lg.device
+    # top-k tokens / log-probs; indices are discrete, values have grad.
+    lps, idx = draft_lg.log_softmax(-1).topk(k_max, dim=-1)          # [B,L,K]
+    ranks = torch.cartesian_prod(
+        *[torch.arange(int(k), device=device) for k in widths])
+    if ranks.dim() == 1:
+        ranks = ranks.unsqueeze(-1)                                  # [P,g]
+    n_paths = ranks.size(0)
+    # Gather per path without materializing [B,U,P,g,V] (V~1.5e5 would OOM).
+    lp_p, id_p, zv_p, zg_w, same = [], [], [], [], []
+    for j in range(gamma):
+        rj = ranks[:, j]                                             # [P]
+        lp_j = lps[:, j:j + usable][:, :, rj]                        # [B,U,P]
+        id_j = idx[:, j:j + usable][:, :, rj]                        # [B,U,P]
+        zg_j = draft_lg[:, j:j + usable].gather(
+            -1, target_argmax[:, j:j + usable].unsqueeze(-1)).squeeze(-1)
+        zv_j = torch.gather(draft_lg[:, j:j + usable], -1, id_j)     # [B,U,P]
+        g_j = target_argmax[:, j:j + usable]
+        lp_p.append(lp_j); id_p.append(id_j); zv_p.append(zv_j)
+        zg_w.append(zg_j); same.append(id_j == g_j.unsqueeze(-1))
+    lp_p = torch.stack(lp_p, dim=-1)                                 # [B,U,P,g]
+    zv_p = torch.stack(zv_p, dim=-1)
+    zg_w = torch.stack(zg_w, dim=-1)                                 # [B,U,g]
+    same = torch.stack(same, dim=-1)                                 # [B,U,P,g]
+    mt = max(float(match_temp), 1e-4)
+    beta_miss = torch.sigmoid((zg_w.unsqueeze(2) - zv_p) / mt)
+    beta = torch.where(same, torch.ones_like(beta_miss), beta_miss)
+    # soft EAL along path: e = Σ_d w_d Π_{j≤d} β_j
+    surv = torch.cumprod(beta, dim=-1)                               # [B,U,P,g]
+    if step_weights is None:
+        e = surv.sum(-1)
+    else:
+        e = (surv * step_weights.view(1, 1, 1, -1)).sum(-1)          # [B,U,P]
+    pt = max(float(path_temp), 1e-4)
+    logits_w = lp_p.sum(-1) / pt                                     # [B,U,P]
+    if 0 < int(path_keep) < n_paths:
+        keep_idx = logits_w.detach().topk(int(path_keep), dim=-1).indices
+        keep = torch.zeros_like(logits_w, dtype=torch.bool).scatter_(-1, keep_idx, True)
+        logits_w = logits_w.masked_fill(~keep, float('-inf'))
+    w = torch.softmax(logits_w, dim=-1)
+    E = (w * e).sum(-1)                                              # [B,U]
+    Var = (w * (e - E.unsqueeze(-1)).square()).sum(-1)
+    eta = float(risk_eta)
+    if eta > 0.0:
+        logw = torch.log_softmax(logits_w, dim=-1)
+        R = -torch.logsumexp(logw - eta * e, dim=-1) / eta
+    else:
+        R = E
+    return E, Var, R
+
+
 _GEMMA4_CAUSAL_CACHE_ROOT = "/scratch/tx856/.cache/gemma4_causal"
 
 
@@ -618,7 +696,12 @@ class SmallLMDraftModel(nn.Module):
         # ── GRPO loss (computed before aux=none early return so it applies
         #    to pure anchor configs as well) ──
         grpo_loss = torch.tensor(0.0, device=device)
-        if grpo_coef > 0.0 and self.ref_draft_model is not None:
+        if grpo_coef > 0.0 and grpo_reward in ('tree_t1', 'tree_t0'):
+            # EAL-as-reward, on-policy, tree widths from --altree_topk.
+            grpo_loss = self._compute_grpo_tree_loss(
+                mask, draft_lg, target_argmax, target_lg,
+                grpo_k_groups, grpo_m, t1=(grpo_reward == 'tree_t1'))
+        elif grpo_coef > 0.0 and self.ref_draft_model is not None:
             if grpo_mode == 'sample':
                 grpo_loss = self._compute_grpo_sample_loss(
                     input_ids, attention_mask, mask,
@@ -1086,7 +1169,18 @@ class SmallLMDraftModel(nn.Module):
             cols = [adv[ks[j]][:, j:j + usable] for j in range(gamma)]
             cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
             acc_length = (cum_prod * weights).sum(dim=-1)
-            aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
+            risk_eta = float(getattr(self, 't1_risk_eta', 0.0))
+            if risk_eta > 0.0:
+                # Entropic risk over the batch's valid windows,
+                # R = -(1/η) log mean_w exp(-η EAL_w): window weights
+                # softmax(-η EAL_w) emphasize hard positions; η→0 is the mean.
+                m = win_mask.bool()
+                vals = (-risk_eta * acc_length).masked_fill(~m, float('-inf'))
+                R = -(torch.logsumexp(vals.flatten(), 0)
+                      - torch.log(nv_win.float().clamp(min=1.0))) / risk_eta
+                aux = -R
+            else:
+                aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
 
         elif aux_loss in ('greedy_tree_eal_more_dense_t1_sigmoid',
                           'greedy_tree_eal_more_dense_t1_sigmoid_det'):
@@ -1120,35 +1214,54 @@ class SmallLMDraftModel(nn.Module):
 
         elif aux_loss == 'greedy_tree_eal_more_dense_t0':
             # greedy_Tree_EAL_More_dense_T0: greedy draft, greedy (T=0) target.
-            # Acceptance is deterministic and siblings do not interact, so
-            # each of the K kept paths gets its own truncated EAL and the
-            # tree is their average (TreeEAL-Avg):
-            #   -1/K sum_k sum_{d<=L_t(P_k)} prod_{j<=d} q_j(g*_j)
-            # Along a matched prefix the path context is the sequence
-            # context, so q_j(g*_j) is the draft probability of the target
-            # mode at s+j-1 and paths with L_t(P_k) >= d share that product:
-            #   = -sum_d (n_d / K) prod_{j<=d} q(g*_{s+j-1})
-            # n_d (kept paths accepting >= d tokens) follows eval
-            # --path-topk and carries no gradient. q is the T=1 draft
-            # probability (softmax(z / prob_T) with t0_q_anneal). At T=1 its
-            # draft gradient is ~0.28x al_tv's, so coef 35 matches Chain 10.
+            # Default (t0_soft_path=False): TreeEAL-Avg with detached path
+            # counts n_d and shared q(g*) (see kept_path_depth_counts).
+            # Soft-path mode (t0_soft_path=True): path-private soft accepts
+            # + soft path weights; loss = -E[+λ Var] (see soft_path_tree_eal_stats).
             topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
             if len(topk_list) < gamma:
                 topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
             ks = [max(int(k), 1) for k in topk_list[:gamma]]
-            n_paths = int(getattr(self, 'tree_path_topk', 4))
-            n_d = kept_path_depth_counts(
-                draft_lg.detach(), target_argmax, ks, n_paths, usable)
-            k_eff = min(n_paths, math.prod(ks))
-            if getattr(self, 't0_q_anneal', False):
-                logq = F.log_softmax(draft_lg / prob_temperature, dim=-1)
+            var_coef = float(getattr(self, 't0_var_coef', 0.0))
+            if getattr(self, 't0_soft_path', False):
+                E_soft, Var_soft, R_soft = soft_path_tree_eal_stats(
+                    draft_lg, target_argmax, ks, usable,
+                    path_temp=float(getattr(self, 't0_path_temp', 0.5)),
+                    match_temp=float(getattr(self, 't0_match_temp', 0.5)),
+                    step_weights=weights,
+                    path_keep=int(getattr(self, 't0_path_keep', 0)),
+                    risk_eta=float(getattr(self, 't0_risk_eta', 0.0)),
+                )
+                # Per-window scalars [B, usable]; R_soft == E_soft when eta == 0.
+                aux = -(R_soft * win_mask.float()).sum() / (nv_win + 1e-8)
+                if var_coef != 0.0:
+                    aux = aux + var_coef * (
+                        Var_soft * win_mask.float()).sum() / (nv_win + 1e-8)
             else:
-                logq = draft_logp
-            q_u = logq.gather(-1, target_argmax.unsqueeze(-1)).squeeze(-1).exp()
-            cols = [q_u[:, j:j + usable] for j in range(gamma)]
-            cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
-            acc_length = (cum_prod * (n_d / k_eff) * weights).sum(dim=-1)
-            aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
+                n_paths = int(getattr(self, 'tree_path_topk', 4))
+                n_d = kept_path_depth_counts(
+                    draft_lg.detach(), target_argmax, ks, n_paths, usable)
+                k_eff = min(n_paths, math.prod(ks))
+                if getattr(self, 't0_q_anneal', False):
+                    logq = F.log_softmax(draft_lg / prob_temperature, dim=-1)
+                else:
+                    logq = draft_logp
+                q_u = logq.gather(-1, target_argmax.unsqueeze(-1)).squeeze(-1).exp()
+                cols = [q_u[:, j:j + usable] for j in range(gamma)]
+                cum_prod = torch.cumprod(torch.stack(cols, dim=-1), dim=-1)
+                acc_length = (cum_prod * (n_d / k_eff) * weights).sum(dim=-1)
+                aux = -(acc_length * win_mask.float()).sum() / (nv_win + 1e-8)
+                if var_coef != 0.0:
+                    # Legacy shared-q / detached-n_d variance (weak signal).
+                    S = F.pad(torch.cumsum(cum_prod, dim=-1), (1, 0))
+                    n_full = torch.cat([
+                        torch.full_like(n_d[..., :1], float(k_eff)), n_d], dim=-1)
+                    c_l = (n_full - F.pad(n_d, (0, 1))) / k_eff
+                    e1 = (c_l * S).sum(-1)
+                    e2 = (c_l * S * S).sum(-1)
+                    var_paths = e2 - e1 * e1
+                    aux = aux + var_coef * (
+                        var_paths * win_mask.float()).sum() / (nv_win + 1e-8)
 
         elif aux_loss in ('sample_tree_eal_more_dense', 'tree_eal_more_dense'):
             # sample_Tree_EAL_More_dense: sampled-draft residual verify with
@@ -1847,6 +1960,103 @@ class SmallLMDraftModel(nn.Module):
         if grpo_losses:
             return torch.stack(grpo_losses).mean()
         return torch.tensor(0.0, device=device)
+
+    def _compute_grpo_tree_loss(self, mask, draft_lg, target_argmax, target_lg,
+                                K_groups, m_win, t1):
+        """On-policy GRPO with Tree EAL as the reward (no ref model needed).
+
+        Policy: at depth j of a gamma-window (teacher-forced contexts) the
+        draft proposes an ordered set of k_j tokens drawn without replacement
+        from q_j = softmax(z_j) (Plackett-Luce), k = --altree_topk (the tree
+        widths). Environment outcome at depth j:
+            T=0 : target greedy token g*_j
+            T=1 : y_j ~ p_j, a sample from the T=1 target
+        The sibling group advances iff the outcome is in the sampled set
+        (for a T=1 one-hot EAGLE verify this has probability sum_{v in G} p(v),
+        the same B^(k) the analytic Tree EAL uses). Reward of a sample is its
+        accepted length (EAL):
+            R = sum_d prod_{i<=d} hit_i,   G_j = hit_j (1 + G_{j+1}).
+        Advantages are group-standardized over the m_win samples that share
+        one window. Depth j only carries gradient for samples that survived
+        to it (S_j = prod_{i<j} hit_i), baseline = mean of G_j over those:
+            A_j = S_j (G_j - mean_j) / (std(R) + eps)
+            L   = - mean_samples sum_j A_j * log pi_j(G_j)
+        log pi_j is the Plackett-Luce log-prob of the sampled ordered set.
+        """
+        device = draft_lg.device
+        gamma = self.gamma
+        B = draft_lg.shape[0]
+        topk_list = list(getattr(self, 'altree_topk', [1] * gamma))
+        if len(topk_list) < gamma:
+            topk_list = topk_list + [topk_list[-1]] * (gamma - len(topk_list))
+        ks = [max(int(k), 1) for k in topk_list[:gamma]]
+        kmax = max(ks)
+        kj = torch.tensor(ks, device=device)
+        rank_mask = torch.arange(kmax, device=device)[None, :] < kj[:, None]  # [g,K]
+        steps = torch.arange(gamma, device=device)
+        losses = []
+        stats = []
+        for b in range(B):
+            mask_b = mask[b].int()
+            Lp = mask_b.shape[0]
+            if Lp < gamma:
+                continue
+            cum = torch.cat([torch.zeros(1, dtype=torch.long, device=device),
+                             torch.cumsum(mask_b, 0)])
+            valid = (cum[gamma:] - cum[:Lp - gamma + 1]) == gamma
+            starts = valid.nonzero(as_tuple=True)[0].tolist()
+            if not starts:
+                continue
+            random.shuffle(starts)
+            sel = []
+            for s in starts:
+                if all(abs(s - u) >= gamma for u in sel):
+                    sel.append(s)
+                    if len(sel) == K_groups:
+                        break
+            if not sel:
+                continue
+            K = len(sel)
+            pos = torch.tensor(sel, device=device)[:, None] + steps[None, :]  # [K,g]
+            lg = draft_lg[b][pos]                                              # [K,g,V]
+            lp = F.log_softmax(lg, dim=-1)
+            V = lg.shape[-1]
+            with torch.no_grad():
+                q = lp.exp().reshape(K * gamma, V)
+                rows = q.unsqueeze(1).expand(-1, m_win, -1).reshape(-1, V)
+                idx = torch.multinomial(rows, kmax, replacement=False)
+                idx = idx.view(K, gamma, m_win, kmax).permute(0, 2, 1, 3)      # [K,m,g,Kmax]
+                if t1:
+                    p = F.softmax(target_lg[b][pos], dim=-1).reshape(K * gamma, V)
+                    y = torch.multinomial(p, m_win, replacement=True)
+                    y = y.view(K, gamma, m_win).permute(0, 2, 1)               # [K,m,g]
+                else:
+                    y = target_argmax[b][pos].unsqueeze(1).expand(-1, m_win, -1)
+                hit = ((idx == y.unsqueeze(-1)) & rank_mask).any(-1).float()   # [K,m,g]
+                ch = torch.cumprod(hit, dim=-1)
+                S = torch.cat([torch.ones_like(hit[..., :1]), ch[..., :-1]], -1)
+                G = torch.zeros_like(hit)
+                nxt = torch.zeros_like(hit[..., 0])
+                for j in range(gamma - 1, -1, -1):
+                    nxt = hit[..., j] * (1.0 + nxt)
+                    G[..., j] = nxt
+                R0 = G[..., 0]                                                 # [K,m]
+                std = R0.std(dim=1, keepdim=True)
+                cnt = S.sum(dim=1, keepdim=True)                               # [K,1,g]
+                mean_j = (S * G).sum(dim=1, keepdim=True) / cnt.clamp_min(1.0)
+                A = S * (G - mean_j) / (std.unsqueeze(-1) + 1e-6)
+                A = torch.where((cnt >= 2) & (std.unsqueeze(-1) > 1e-6),
+                                A, torch.zeros_like(A)).clamp(-5.0, 5.0)
+                stats.append(R0.mean().item())
+            logP = lp.unsqueeze(1).expand(-1, m_win, -1, -1).gather(-1, idx)   # [K,m,g,Kmax]
+            P = logP.exp()
+            denom = (1.0 - (P.cumsum(-1) - P)).clamp_min(1e-6)
+            logpi = ((logP - denom.log()) * rank_mask).sum(-1)                 # [K,m,g]
+            losses.append(-(A * logpi).sum(-1).mean())
+        self._last_tree_reward = sum(stats) / len(stats) if stats else 0.0
+        if losses:
+            return torch.stack(losses).mean()
+        return draft_lg.sum() * 0.0
 
     def _compute_grpo_sample_loss(self, input_ids, attention_mask, mask,
                                     draft_lg, target_argmax, target_lg,

@@ -171,6 +171,31 @@ parser.add_argument('--tree_path_topk', type=int, default=4,
 parser.add_argument('--t0_q_anneal', action='store_true',
                     help='greedy_tree_eal_more_dense_t0: use softmax(z/prob_T) '
                          'for q(g*) instead of the T=1 draft probability.')
+parser.add_argument('--t0_var_coef', type=float, default=0.0,
+                    help='greedy_tree_eal_more_dense_t0: add var_coef * Var over '
+                         'paths of per-path expected accepted length '
+                         '(+ penalizes spread, - rewards it). 0 = off. '
+                         'With --t0_soft_path uses soft path-private Var.')
+parser.add_argument('--t0_soft_path', action='store_true',
+                    help='greedy_tree_eal_more_dense_t0: use soft path weights '
+                         '(2) + path-private soft accepts (3) instead of '
+                         'detached n_d TreeEAL-Avg.')
+parser.add_argument('--t0_path_temp', type=float, default=0.5,
+                    help='Softmax temperature over path scores when '
+                         '--t0_soft_path is set.')
+parser.add_argument('--t0_match_temp', type=float, default=0.5,
+                    help='Sigmoid temperature for path-private soft accept '
+                         'β=σ((z(g*)-z(v))/T) when --t0_soft_path is set.')
+parser.add_argument('--t0_path_keep', type=int, default=0,
+                    help='--t0_soft_path: normalize path weights only over the '
+                         'top-K paths by draft score (eval --path-topk). 0 = all.')
+parser.add_argument('--t0_risk_eta', type=float, default=0.0,
+                    help='--t0_soft_path: maximize entropic risk '
+                         '-(1/eta) log sum_P w_P exp(-eta e_P) instead of E. 0 = off.')
+parser.add_argument('--t1_risk_eta', type=float, default=0.0,
+                    help='greedy_tree_eal_more_dense_t1: maximize entropic risk '
+                         'over windows -(1/eta) log mean exp(-eta EAL_w) instead '
+                         'of the mean EAL. 0 = off.')
 parser.add_argument('--t1_cand_m', type=int, default=64,
                     help='Candidate set size M=top-M(max(p,q)) for entropic '
                          'soft-top-k in greedy_tree_eal_more_dense_t1.')
@@ -223,8 +248,11 @@ parser.add_argument('--grpo_sample_temp', type=float, default=1.0,
                     help='Temperature for multinomial sampling (only used when '
                          '--grpo_mode=sample).')
 parser.add_argument('--grpo_reward', type=str, default='hard',
-                    choices=['hard', 'eal', 'hard_dist'],
+                    choices=['hard', 'eal', 'hard_dist', 'tree_t1', 'tree_t0'],
                     help='GRPO reward: hard=Σ cumprod(hit) (real τ on greedy/sample); '
+                         'tree_t1 / tree_t0 = Tree EAL as reward, sampled sibling '
+                         'groups of widths --altree_topk vs a T=1-sampled / T=0-greedy '
+                         'target token (on-policy, no ref model); '
                          'eal=Σ cumprod(P_target) (Expected Accept Length, soft); '
                          'hard_dist=hard + R_dist auxiliary when k=0 '
                          '(Distribution-Based Proximity Reward, paper §4.3.2).')
@@ -501,6 +529,13 @@ model.altree_topk = [int(x) for x in args.altree_topk.split(',') if x.strip()]
 model.greedy_tau = args.greedy_tau
 model.tree_path_topk = args.tree_path_topk
 model.t0_q_anneal = args.t0_q_anneal
+model.t0_var_coef = args.t0_var_coef
+model.t0_soft_path = args.t0_soft_path
+model.t0_path_temp = args.t0_path_temp
+model.t0_match_temp = args.t0_match_temp
+model.t0_path_keep = args.t0_path_keep
+model.t0_risk_eta = args.t0_risk_eta
+model.t1_risk_eta = args.t1_risk_eta
 model.t1_cand_m = args.t1_cand_m
 model.t1_dpace_alpha = args.t1_dpace_alpha
 model.t1_exclude_self = args.t1_exclude_self

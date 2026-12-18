@@ -59,9 +59,11 @@ p.add_argument("--max_len", type=int, default=2048)
 p.add_argument("--max_train_samples", type=int, default=None)
 p.add_argument("--num_epochs", type=int, default=2)
 p.add_argument("--lr", type=float, default=None)
-p.add_argument("--warmup_rule", choices=["tenth", "qwen"], default="tenth",
-               help="tenth: warmup = 10%% of the steps. qwen: the Qwen3-0.6B+8B runs' schedule "
-                    "(run_newmix_kl_chain_tree.sh): warmup = min(200, max(50, steps // 20)), "
+p.add_argument("--warmup_rule", choices=["tenth", "qwen", "large_four"], default="tenth",
+               help="tenth: warmup = 10%% of the steps. large_four: the Qwen3-0.6B+8B large run "
+                    "(upstream/5test sdpo/scripts/tree_eal/run_large_four.sh; its ds_train.json has warmup 20, "
+                    "total 15842): warmup = min(20, max(2, steps // 10)), total = steps + 5. "
+                    "qwen (superseded): run_newmix_kl_chain_tree.sh, warmup = min(200, max(50, steps // 20)), "
                     "total = steps + 10")
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--save_every_steps", type=int, default=1000)
@@ -85,7 +87,10 @@ grad_accum = ds_config["gradient_accumulation_steps"]
 effective_bs = micro_bs * grad_accum * n_gpus
 steps_per_epoch = math.ceil(len(train_ds) / effective_bs)
 total_steps = steps_per_epoch * args.num_epochs
-if args.warmup_rule == "qwen":
+if args.warmup_rule == "large_four":
+    ds_config["scheduler"]["params"]["total_num_steps"] = total_steps + 5
+    ds_config["scheduler"]["params"]["warmup_num_steps"] = min(20, max(2, total_steps // 10))
+elif args.warmup_rule == "qwen":
     ds_config["scheduler"]["params"]["total_num_steps"] = total_steps + 10
     ds_config["scheduler"]["params"]["warmup_num_steps"] = min(200, max(50, total_steps // 20))
 else:

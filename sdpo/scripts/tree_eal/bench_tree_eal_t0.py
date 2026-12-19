@@ -36,6 +36,7 @@ CKPT = f'{ROOT}/checkpoints/bench_tree_eal_t0_10k'
 LOGDIR = f'{ROOT}/logs/bench_tree_eal_t0_10k'
 GPUS = [int(g) for g in os.environ.get('BENCH_GPUS', '0,1,2,3').split(',')]
 FREE_MB = 2000
+MAX_ATTEMPTS = 3
 EPOCHS = 1
 LR = 2e-6
 HELDOUT_BENCH = 'gsm8k_ho,humaneval_ho,sharegpt_ho'
@@ -204,7 +205,7 @@ def main():
             print(j['name'], 'done=' + str(os.path.isfile(j['done'])), j['deps'])
         return
 
-    running, failed = {}, set()
+    running, failed, attempts = {}, set(), {}
     done_set = {j['name'] for j in jobs if os.path.isfile(j['done'])}
     while True:
         for name in list(running):
@@ -222,8 +223,13 @@ def main():
                 except Exception as e:
                     print(f'[{ts}] WARN summarize failed: {e}', flush=True)
             else:
-                failed.add(name)
-                print(f'[{ts}] FAIL {name} rc={rc} (gpus={gpus})', flush=True)
+                # Other users can grab a GPU right after the free check and
+                # OOM us, so retry a few times before giving up.
+                attempts[name] = attempts.get(name, 0) + 1
+                if attempts[name] >= MAX_ATTEMPTS:
+                    failed.add(name)
+                print(f'[{ts}] FAIL {name} rc={rc} (gpus={gpus}) '
+                      f'attempt {attempts[name]}/{MAX_ATTEMPTS}', flush=True)
 
         taken = {g for _, gpus in running.values() for g in gpus}
         avail = free_gpus(taken)

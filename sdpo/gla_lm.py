@@ -355,15 +355,17 @@ class GLALM(nn.Module):
         return mod.out(o, x)
 
     @torch.no_grad()
-    def tree_step(self, cache, buf, tokens, parent, valid=None):
+    def tree_step(self, cache, buf, tokens, parent, valid=None, meta=None):
         """Add n nodes per row (tokens, parent [B, n]; parent indexes an earlier
         node of `buf` or of this call, -1 = continues the committed sequence).
         Returns logits [B, n, V]. valid=False marks padding nodes (no-ops that
-        must not be anyone's parent)."""
+        must not be anyone's parent). meta = (anc [B, N, N], pos [B, N]) of the
+        grown tree, precomputed for a fixed tree shape: skips _tree_meta's
+        per-node loop and its host syncs (parent is then unused)."""
         B, n = tokens.shape
         if valid is None:
             valid = torch.ones(B, n, dtype=torch.bool, device=tokens.device)
-        anc, pos = self._tree_meta(cache, buf, parent)
+        anc, pos = self._tree_meta(cache, buf, parent) if meta is None else meta
         h = self.model.embeddings(tokens)
         for i, blk in enumerate(self.model.layers):
             h = h + self._attn_tree(i, blk.attn, blk.attn_norm(h), cache, buf, anc, valid)

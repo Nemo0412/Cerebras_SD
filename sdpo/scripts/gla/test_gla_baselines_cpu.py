@@ -13,6 +13,9 @@ Checks
   5  GTO with a draft == target: every group's best path is accepted in full
      and the loss is nonzero against a perturbed reference
   6  save_pretrained -> from_pretrained round trip (tied and untied heads)
+  7  fast GTO trees (GLA_GTO_IMPL=batch: one chained context pass, batched static-mask
+     expansion) == the per-group loop: same nodes and path scores, and the same GTO
+     loss / reward / gradient (the CUDA-graph replay is checked by gpu_check.py)
 """
 
 import os
@@ -188,6 +191,46 @@ def test_gto_accept():
                                          for s, l, r, g in res) + ")")
 
 
+def test_gto_fast():
+    top_k = (4, 3, 2, 1, 1, 1, 1)
+    V = 67
+    ids, am, lm = batch(V, (48, 40), seed=9)
+    m = pair(top_k=top_k, same=True)    # draft == target on greedy data: groups survive
+    with torch.no_grad():
+        for b, n in ((0, 48), (1, 40)):
+            for t in range(4, n):
+                ids[b, t] = m.target_model.full_logits(ids[b:b + 1, :t])[0, -1].argmax()
+    m.init_ref_draft(None)
+    torch.manual_seed(11)
+    with torch.no_grad():
+        for p in m.ref_draft.parameters():
+            p.add_(0.03 * torch.randn_like(p))
+    groups = [(0, 5), (0, 17), (0, 30), (1, 8), (1, 33)]
+    out = {}
+    for impl in ("loop", "batch"):
+        os.environ["GLA_GTO_IMPL"] = impl
+        out[impl] = m.gto_trees(m.draft_model, ids, None, groups, 4, list(top_k))
+    nodes_ok = torch.equal(out["loop"][0], out["batch"][0])
+    sc_err = err(out["loop"][1], out["batch"][1])
+    res = {}
+    for impl in ("loop", "batch"):
+        os.environ["GLA_GTO_IMPL"] = impl
+        m.zero_grad(set_to_none=True)
+        m.train()
+        random.seed(3)
+        dz = m.aligned(m.draft_model, m.draft_tf(ids, None))
+        gl, gr = m._gto_loss(ids, None, dz, m.target_model(ids).logits, lm, 4, len(top_k))
+        gl.backward()
+        g = torch.cat([p.grad.flatten() for p in m.draft_model.parameters() if p.grad is not None])
+        res[impl] = (gl.item(), gr, g)
+    os.environ.pop("GLA_GTO_IMPL")
+    (l0, r0, g0), (l1, r1, g1) = res["loop"], res["batch"]
+    ok = nodes_ok and sc_err < 1e-4 and l0 != 0 and abs(l0 - l1) < 1e-6 and abs(r0 - r1) < 1e-6 and err(g0, g1) < 1e-6
+    check("7 fast GTO trees (batched, static mask) == per-group loop", ok,
+          f"(nodes equal {nodes_ok}, score err {sc_err:.1e}, loss {l0:.5f}/{l1:.5f}, "
+          f"reward {r0:.4f}/{r1:.4f}, grad err {err(g0, g1):.1e})")
+
+
 def test_save():
     ok, worst = True, 0.0
     for tie in (False, True):
@@ -208,6 +251,7 @@ def main():
     test_contexts()
     test_tree()
     test_gto_accept()
+    test_gto_fast()
     test_save()
     print(f"\n{'ALL PASS' if not FAILS else 'FAILED: ' + ', '.join(FAILS)}", flush=True)
     sys.exit(1 if FAILS else 0)
